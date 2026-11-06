@@ -25,6 +25,28 @@ function Assert-LocalPath([string]$Path) {
     }
     return $full
 }
+function Assert-BuildArtifact([string]$Path, [string]$Target, [string]$Name) {
+    if (($Path -split '[\\/]') -contains '..') { throw 'EXE 路径不得含 .. 穿越。' }
+    $targetRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Target))
+    $full = [IO.Path]::GetFullPath($Path)
+    if (-not $full.StartsWith($targetRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'EXE 必须位于构建 target 目录内。'
+    }
+    if (-not [string]::Equals([IO.Path]::GetFileName($full), "$Name.exe", [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'EXE 文件名必须与 Cargo 包名一致。'
+    }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "找不到 release EXE：$full" }
+    # Reject links in the artifact and its ancestors, including an external target directory.
+    $cursor = $full
+    while ($cursor) {
+        if ((Get-Item -LiteralPath $cursor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "拒绝链接或重解析路径：$cursor"
+        }
+        $cursor = Split-Path $cursor -Parent
+    }
+    if ((Get-Item -LiteralPath $full -Force).Length -le 1MB) { throw 'EXE 必须大于 1 MB。' }
+    return $full
+}
 function Get-PeInfo([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
     $reader = [IO.BinaryReader]::new($stream)
@@ -88,8 +110,8 @@ try {
     $metaRaw = & cargo.exe metadata --manifest-path src-tauri/Cargo.toml --format-version 1 --no-deps --locked --offline
     if ($LASTEXITCODE -ne 0) { throw '无法读取构建产物目录。' }
     $meta = ($metaRaw -join "`n") | ConvertFrom-Json
-    $exe = Assert-LocalPath (Join-Path $meta.target_directory "release/$name.exe")
-    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "找不到 release EXE：$exe" }
+    $target = [IO.Path]::GetFullPath($meta.target_directory)
+    $exe = Assert-BuildArtifact (Join-Path $target "release/$name.exe") $target $name
     $pe = Get-PeInfo $exe
     New-Item -ItemType Directory -Path $out -Force | Out-Null
     $stage = Assert-LocalPath (Join-Path $out ('.package-' + [guid]::NewGuid().ToString('N')))
