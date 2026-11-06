@@ -2,6 +2,12 @@
 
 记录 XArchive 各版本的主要变化，采用 Keep a Changelog 风格。
 
+## [0.2.1] - 2026-11-07
+
+### 修复
+
+- 修复主窗口缺少事件监听权限，导致 archive-progress、export-progress、layout-progress 进度事件被 ACL 拒绝的问题（界面提示 plugin:event|listen not allowed by ACL）。
+
 ## [0.2.0] - 2026-10-15
 
 ### 新增
