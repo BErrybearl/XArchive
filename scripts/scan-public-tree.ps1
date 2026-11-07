@@ -5,9 +5,11 @@ param([string]$Root = (Split-Path $PSScriptRoot -Parent))
 # Dot-source this file to use the same scanner before git init.
 . (Join-Path $PSScriptRoot 'sensitive-rules.ps1')
 
-function Get-PublicFiles([string]$Directory) {
+function Get-PublicFiles([string]$Directory, [bool]$IsRoot = $false) {
     foreach ($item in (Get-ChildItem -LiteralPath $Directory -Force)) {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '扫描拒绝链接或重解析路径。' }
+        # In a git worktree the root .git is a file holding the main repository path.
+        if ($IsRoot -and $item.Name -ceq '.git') { continue }
         if ($item.PSIsContainer) {
             if ($item.Name -in @('.git', 'node_modules', 'target', 'dist', '.local', '.runtime')) { continue }
             Get-PublicFiles $item.FullName
@@ -50,7 +52,7 @@ function Invoke-PublicTreeScan([string]$Directory) {
         $counts[$rule.Name] = 0
     }
     $binary = 0; $textFiles = 0
-    foreach ($file in @(Get-PublicFiles $Directory)) {
+    foreach ($file in @(Get-PublicFiles $Directory $true)) {
         $relative = [IO.Path]::GetRelativePath($Directory, $file.FullName).Replace('\', '/')
         $bytes = [IO.File]::ReadAllBytes($file.FullName)
         if ([Array]::IndexOf($bytes, [byte]0) -ge 0) {
