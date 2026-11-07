@@ -17,3 +17,7 @@ scripts/license-templates/*.txt text eol=lf
 
 # Preserve imported reference bytes, including patch context whitespace.
 reference/python/** -text -whitespace
+
+# Shell entrypoints must keep LF so the hook stays executable on every checkout.
+.githooks/* text eol=lf
+*.sh text eol=lf
