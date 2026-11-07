@@ -68,7 +68,9 @@ pwsh -NoProfile -File scripts/package-release.ps1 -SkipBuild -Zip
 
 保持 `package.json`、Cargo 与 Tauri 配置的版本一致；完成相关测试、公开扫描和人工验收，再生成第三方许可、构建 release 并打包。核对便携 EXE、可选 ZIP、许可文件与 SHA-256 清单，确认包内无运行数据。经维护者确认后提交、打标签并上传发布产物；当前未配置自动更新服务。使用说明见 `使用说明.md`，贡献约定见 `CONTRIBUTING.md`，安全问题按 `SECURITY.md` 报告。
 
-以下受管段是跨仓库通用规则（规范版本 2026-11-07.3）。本仓库原有约定与受管段重叠或冲突时，以本文件上文中原有的具体约定为准（例如提交格式、测试命令与状态目录）。
+以下受管段是跨仓库通用规则（规范版本 2026-11-07.3）。受管段与本文件上文的具体约定冲突时，以上文为准：提交与推送须当次授权，测试只请求本地模拟服务，测试样本放 `.runtime/`，本机状态分 `.runtime/`、`.local/notes/`、`.local/release/` 三处。除此之外受管段全部适用，包括“多 agent 协作”一节。
+
+本仓库提交格式：`type(scope): 中文标题`（如 `fix(scan): …`），按路径提交，不用 `git add -A`、`git add .`、`git commit -a`；受管段中“格式见本文件开头的项目约定”即指此。
 
 <!-- vibe-rules:begin -->
 ## 开发规则
