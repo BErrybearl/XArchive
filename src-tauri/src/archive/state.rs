@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, ToSql, params, params_from_iter};
 
 #[derive(Default, Debug)]
 pub(super) struct Checkpoint {
@@ -113,33 +113,128 @@ pub(super) fn retries(store: &Store, target: &str) -> Result<Vec<Retry>> {
     }
     Ok(result)
 }
-pub(super) fn failures(store: &Store, target: &str, options: &Options) -> Result<Vec<Failure>> {
-    let mut q=sql(store.connection().prepare("SELECT tweet_id,media_type,attempts,reason,status,payload FROM archive_retries WHERE target_user_id=?1 ORDER BY tweet_id,media_key"))?;
-    let rows = sql(q.query_map([target], |r| {
-        Ok((
-            Failure {
-                tweet_id: r.get(0)?,
-                kind: r.get(1)?,
-                attempts: r.get(2)?,
-                reason: r.get(3)?,
-                terminal: r.get::<_, String>(4)? == "failed",
-            },
-            r.get::<_, String>(5)?,
-        ))
-    }))?;
-    let mut result = Vec::new();
-    for row in rows {
-        let (failure, payload) = sql(row)?;
-        let item: Retry = serde_json::from_str(&payload).map_err(|_| PlatformError::local())?;
-        if options.mode == Mode::Retry
-            || (options.accepts(&failure.kind)
-                && (options.preferences.include_retweets || !item.tweet.retweet)
-                && options.preferences.within_dates(&item.tweet))
-        {
-            result.push(failure);
+const FAILURE_COUNTS: &str =
+    "count(*) FILTER(WHERE status='pending'), count(*) FILTER(WHERE status='failed')";
+
+// 日期和转推筛选只读取必要的 JSON 字段，媒体摘要直接从表列获取。
+const RETRY_SCOPE_SQL: &str = "
+    WHERE target_user_id=?1
+      AND CASE media_type WHEN 'image' THEN ?2 WHEN 'video' THEN ?3 ELSE ?4 END
+      AND CASE WHEN ?5 THEN 1 ELSE coalesce(json_extract(payload,'$.tweet.retweet'),0)=0 END
+      AND CASE WHEN ?6 IS NULL THEN 1 ELSE json_extract(payload,'$.tweet.timestamp')>=?6 END
+      AND CASE WHEN ?7 IS NULL THEN 1 ELSE json_extract(payload,'$.tweet.timestamp')<?7 END";
+
+struct RetryScope {
+    image: bool,
+    video: bool,
+    gif: bool,
+    retweets: bool,
+    start: Option<i64>,
+    end: Option<i64>,
+}
+impl RetryScope {
+    fn new(options: &Options) -> Self {
+        let all = options.mode == Mode::Retry;
+        let prefs = &options.preferences;
+        let (start, end) = if all {
+            (None, None)
+        } else {
+            (
+                prefs
+                    .date_start
+                    .as_deref()
+                    .and_then(date_seconds)
+                    .map(|t| t as i64),
+                prefs
+                    .date_end
+                    .as_deref()
+                    .and_then(date_seconds)
+                    .map(|t| t as i64 + 86400),
+            )
+        };
+        Self {
+            image: all || options.accepts("image"),
+            video: all || options.accepts("video"),
+            gif: all || options.accepts("gif"),
+            retweets: all || prefs.include_retweets,
+            start,
+            end,
         }
     }
-    Ok(result)
+
+    fn bindings<'a>(&'a self, target: &'a &str) -> [&'a dyn ToSql; 7] {
+        [
+            target,
+            &self.image,
+            &self.video,
+            &self.gif,
+            &self.retweets,
+            &self.start,
+            &self.end,
+        ]
+    }
+}
+
+pub(super) fn count_failures(store: &Store, target: &str) -> Result<(u64, u64)> {
+    sql(store.connection().query_row(
+        &format!("SELECT {FAILURE_COUNTS} FROM archive_retries WHERE target_user_id=?1"),
+        [target],
+        read_failure_counts,
+    ))
+}
+
+pub(super) fn count_scoped_failures(
+    store: &Store,
+    target: &str,
+    options: &Options,
+) -> Result<(u64, u64)> {
+    let scope = RetryScope::new(options);
+    if scope.image
+        && scope.video
+        && scope.gif
+        && scope.retweets
+        && scope.start.is_none()
+        && scope.end.is_none()
+    {
+        return count_failures(store, target);
+    }
+    let query = format!("SELECT {FAILURE_COUNTS} FROM archive_retries {RETRY_SCOPE_SQL}");
+    sql(store
+        .connection()
+        .query_row(&query, scope.bindings(&target), read_failure_counts))
+}
+
+fn read_failure_counts(row: &rusqlite::Row<'_>) -> rusqlite::Result<(u64, u64)> {
+    Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64))
+}
+
+/// 按推文 ID 和媒体键分页读取当前任务范围内的失败摘要。
+pub fn failure_page(
+    store: &Store,
+    target: &str,
+    options: &Options,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<Failure>> {
+    let scope = RetryScope::new(options);
+    let mut q = sql(store.connection().prepare(&format!(
+        "SELECT tweet_id,media_type,attempts,reason,status='failed' FROM archive_retries
+         {RETRY_SCOPE_SQL} ORDER BY tweet_id,media_key LIMIT ?8 OFFSET ?9"
+    )))?;
+    let bindings = scope
+        .bindings(&target)
+        .into_iter()
+        .chain([&limit as &dyn ToSql, &offset]);
+    let rows = sql(q.query_map(params_from_iter(bindings), |r| {
+        Ok(Failure {
+            tweet_id: r.get(0)?,
+            kind: r.get(1)?,
+            attempts: r.get(2)?,
+            reason: r.get(3)?,
+            terminal: r.get(4)?,
+        })
+    }))?;
+    sql(rows.collect())
 }
 
 fn unsigned(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<u64>> {

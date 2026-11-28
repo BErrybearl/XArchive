@@ -4,7 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     path::Path,
@@ -89,12 +89,7 @@ pub fn load(root: &Path) -> (Params, Vec<String>) {
         if !patch.is_object() {
             return Err(PlatformError::interface());
         }
-        let mut base = serde_json::to_value(&fallback).map_err(|_| PlatformError::interface())?;
-        merge(&mut base, patch);
-        let params: Params =
-            serde_json::from_value(base).map_err(|_| PlatformError::interface())?;
-        validate(&params)?;
-        Ok(params)
+        patched_params(&fallback, patch)
     };
     match attempt() {
         Ok(params) => (params, vec!["已读取 platform.json 覆盖参数".into()]),
@@ -109,6 +104,33 @@ pub fn load(root: &Path) -> (Params, Vec<String>) {
     }
 }
 
+fn patched_params(original: &Params, patch: Value) -> Result<Params> {
+    let mut base = serde_json::to_value(original).map_err(|_| PlatformError::interface())?;
+    merge(&mut base, patch);
+    let params = serde_json::from_value(base).map_err(|_| PlatformError::interface())?;
+    validate(&params)?;
+    Ok(params)
+}
+
+pub fn save_override(root: &Path, patch_json: &str) -> Result<Params> {
+    if patch_json.len() as u64 > MAX_PARAMS {
+        return Err(PlatformError::interface());
+    }
+    let patch: Value = serde_json::from_str(patch_json).map_err(|_| PlatformError::interface())?;
+    let fields = patch.as_object().ok_or_else(PlatformError::interface)?;
+    if fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "query_ids" | "features" | "field_toggles" | "public_bearer"
+        )
+    }) {
+        return Err(PlatformError::interface());
+    }
+    let updated = patched_params(&load(root).0, patch)?;
+    persist(root, &updated)?;
+    Ok(updated)
+}
+
 pub fn commit_refresh(
     root: &Path,
     original: &Params,
@@ -119,41 +141,61 @@ pub fn commit_refresh(
         return Err(PlatformError::interface());
     }
     let mut updated = original.clone();
-    updated.query_ids.extend(discovered.ids);
-    if let Some(bearer) = discovered.bearer {
-        updated.public_bearer = bearer;
-    }
+    discovered.apply(&mut updated);
     if updated.public_bearer.is_empty() {
         return Err(PlatformError::interface());
     }
     validate(&updated)?;
+    persist(root, &updated)?;
+    Ok(updated)
+}
+
+fn persist(root: &Path, params: &Params) -> Result<()> {
     let path = root.join("platform.json");
     storage::check_path(&path).map_err(|_| PlatformError::local())?;
-    let bytes = serde_json::to_vec_pretty(&updated).map_err(|_| PlatformError::local())?;
+    let bytes = serde_json::to_vec_pretty(params).map_err(|_| PlatformError::local())?;
+    if bytes.len() as u64 > MAX_PARAMS {
+        return Err(PlatformError::interface());
+    }
     let mut file = NamedTempFile::new_in(root).map_err(|_| PlatformError::local())?;
     file.write_all(&bytes).map_err(|_| PlatformError::local())?;
     file.as_file()
         .sync_all()
         .map_err(|_| PlatformError::local())?;
     file.persist(path).map_err(|_| PlatformError::local())?;
-    Ok(updated)
+    Ok(())
 }
+
+type Switches = BTreeMap<String, BTreeMap<String, bool>>;
+type SwitchNames = BTreeMap<String, BTreeSet<String>>;
 
 #[derive(Default)]
 pub struct Discovery {
     pub ids: BTreeMap<String, String>,
     pub bearer: Option<String>,
+    pub features: BTreeMap<String, BTreeMap<String, bool>>,
+    pub field_toggles: BTreeMap<String, BTreeMap<String, bool>>,
+    feature_names: SwitchNames,
+    field_toggle_names: SwitchNames,
 }
 
 impl Discovery {
     pub fn scan(&mut self, text: &str) {
         let forward = Regex::new(r#"(?:queryId|\"queryId\")\s*:\s*\"([A-Za-z0-9_-]+)\"\s*,\s*(?:operationName|\"operationName\")\s*:\s*\"(Viewer|UserByScreenName|UserMedia|UserTweets)\""#).expect("static regex");
         let reverse = Regex::new(r#"(?:operationName|\"operationName\")\s*:\s*\"(Viewer|UserByScreenName|UserMedia|UserTweets)\"\s*,\s*(?:queryId|\"queryId\")\s*:\s*\"([A-Za-z0-9_-]+)\""#).expect("static regex");
-        for m in forward.captures_iter(text) {
-            self.ids.entry(m[2].into()).or_insert_with(|| m[1].into());
-        }
-        for m in reverse.captures_iter(text) {
-            self.ids.entry(m[1].into()).or_insert_with(|| m[2].into());
+        let prefix = Regex::new(r#"^\s*,\s*(?:(?:"operationType"|operationType)\s*:\s*["'][^"']*["']\s*,\s*)?(?:(?:"metadata"|metadata)\s*:\s*\{\s*)?"#).expect("static regex");
+        let switches = Regex::new(r#"^\s*(?:"(featureSwitches|fieldToggles)"|(featureSwitches|fieldToggles))\s*:\s*(\[[^\[\]]*\]|\{[^{}]*\})"#).expect("static regex");
+        for (pattern, id, op) in [(&forward, 1, 2), (&reverse, 2, 1)] {
+            for m in pattern.captures_iter(text) {
+                let registered = self.ids.entry(m[op].into()).or_insert_with(|| m[id].into());
+                if registered.as_str() != &m[id] {
+                    continue;
+                }
+                let tail = &text[m.get(0).unwrap().end()..];
+                if let Some(prefix) = prefix.find(tail) {
+                    self.scan_switches(&m[op], &tail[prefix.end()..], &switches);
+                }
+            }
         }
         // Same heuristic as the preserved Python code, not proof of online validity.
         let bearer =
@@ -164,6 +206,80 @@ impl Discovery {
     }
     pub fn complete(&self) -> bool {
         OPERATIONS.iter().all(|op| self.ids.contains_key(*op)) && self.bearer.is_some()
+    }
+
+    fn scan_switches(&mut self, operation: &str, mut tail: &str, pattern: &Regex) {
+        while let Some(m) = pattern.captures(tail) {
+            let kind = m.get(1).or_else(|| m.get(2)).unwrap().as_str();
+            let (values, names) = if kind == "featureSwitches" {
+                (&mut self.features, &mut self.feature_names)
+            } else {
+                (&mut self.field_toggles, &mut self.field_toggle_names)
+            };
+            let raw = &m[3];
+            if let Some(entries) = raw.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                for (name, value) in entries.split(',').filter_map(|entry| entry.split_once(':')) {
+                    let name = name.trim().trim_matches(['"', '\'']);
+                    if valid_id(name)
+                        && let Ok(value) = value.trim().parse::<bool>()
+                    {
+                        values
+                            .entry(operation.into())
+                            .or_default()
+                            .entry(name.into())
+                            .or_insert(value);
+                    }
+                }
+            } else {
+                let entries = &raw[1..raw.len() - 1];
+                for entry in entries.split(',') {
+                    let entry = entry.trim();
+                    let name = entry
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .or_else(|| entry.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')));
+                    if let Some(name) = name.filter(|name| valid_id(name)) {
+                        names
+                            .entry(operation.into())
+                            .or_default()
+                            .insert(name.into());
+                    }
+                }
+            }
+            let Some(rest) = tail[m.get(0).unwrap().end()..]
+                .trim_start()
+                .strip_prefix(',')
+            else {
+                break;
+            };
+            tail = rest;
+        }
+    }
+
+    pub(crate) fn apply(self, params: &mut Params) {
+        params.query_ids.extend(self.ids);
+        if let Some(bearer) = self.bearer {
+            params.public_bearer = bearer;
+        }
+        merge_switches(&mut params.features, self.features, self.feature_names);
+        merge_switches(
+            &mut params.field_toggles,
+            self.field_toggles,
+            self.field_toggle_names,
+        );
+    }
+}
+
+fn merge_switches(target: &mut Switches, values: Switches, names: SwitchNames) {
+    // 脚本有时只列出名称。保留已有值，新键默认关闭。
+    for (op, names) in names {
+        let switches = target.entry(op).or_default();
+        for name in names {
+            switches.entry(name).or_insert(false);
+        }
+    }
+    for (op, values) in values {
+        target.entry(op).or_default().extend(values);
     }
 }
 

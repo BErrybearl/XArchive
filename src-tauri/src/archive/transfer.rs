@@ -138,7 +138,6 @@ fn commit(
             );
         }
     }
-    refresh_failures(store, target, options, p)?;
     Ok(())
 }
 enum Event {
