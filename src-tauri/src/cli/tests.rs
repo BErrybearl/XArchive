@@ -27,6 +27,26 @@ fn arguments_preserve_gui_only_when_empty_and_require_exact_options() {
         parse(args(&["verify"])).unwrap(),
         Some(Command::Verify { data: None })
     );
+    assert_eq!(
+        parse(args(&["serve"])).unwrap(),
+        Some(Command::Serve(server::Options::default()))
+    );
+    assert_eq!(
+        parse(args(&[
+            "serve",
+            "--port",
+            "8888",
+            "--no-open",
+            "--data",
+            "隔离 目录"
+        ]))
+        .unwrap(),
+        Some(Command::Serve(server::Options {
+            port: Some(8888),
+            no_open: true,
+            data: Some("隔离 目录".into())
+        }))
+    );
     for invalid in [
         vec!["unknown"],
         vec!["--help", "verify"],
@@ -37,6 +57,11 @@ fn arguments_preserve_gui_only_when_empty_and_require_exact_options() {
         vec!["verify", "--data", ""],
         vec!["verify", "--data", "a", "--data", "b"],
         vec!["verify", "extra"],
+        vec!["serve", "--port", "0"],
+        vec!["serve", "--port", "65536"],
+        vec!["serve", "--port"],
+        vec!["serve", "--data", "--no-open"],
+        vec!["serve", "--no-open", "--no-open"],
     ] {
         assert!(parse(args(&invalid)).is_err(), "{invalid:?}");
     }
@@ -106,7 +131,7 @@ fn gui_directory_switch_retains_old_lock_on_occupancy_or_persistence_failure() {
 }
 
 #[test]
-fn gui_startup_errors_return_before_launch_and_release_any_acquired_lock() {
+fn server_startup_rejects_occupied_or_invalid_data_directory() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -114,25 +139,20 @@ fn gui_startup_errors_return_before_launch_and_release_any_acquired_lock() {
     fs::create_dir_all(&base).unwrap();
     let dir = tempfile::tempdir_in(base).unwrap();
     let lock = storage::DirectoryLock::acquire(dir.path()).unwrap();
-    let result = crate::with_startup_directory(Ok(dir.path().to_owned()), |_| {
-        panic!("occupied directory must not launch GUI")
-    });
+    let serve = |path: &Path| {
+        server::serve(server::Options {
+            port: Some(0),
+            no_open: true,
+            data: Some(path.to_owned()),
+        })
+    };
+    let result = serve(dir.path());
     assert!(result.unwrap_err().contains("已被其他 XArchive"));
     drop(lock);
     let blocked = dir.path().join("file");
     fs::write(&blocked, b"not a directory").unwrap();
-    assert!(
-        crate::with_startup_directory(Ok(blocked), |_| panic!(
-            "invalid directory must not launch GUI"
-        ))
-        .is_err()
-    );
-    assert!(
-        crate::with_startup_directory(Ok(dir.path().to_owned()), |_| Err(
-            "synthetic startup failure".into()
-        ))
-        .is_err()
-    );
+    assert!(serve(&blocked).is_err());
+    assert!(!dir.path().join("web-instance.json").exists());
     assert!(storage::DirectoryLock::acquire(dir.path()).is_ok());
 }
 

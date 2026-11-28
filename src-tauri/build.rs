@@ -17,5 +17,4 @@ fn main() {
     fs::write(out.join("notices.deflate"), encoder.finish().unwrap()).unwrap();
     let source = if license.exists() { license } else { fallback };
     fs::copy(source, out.join("project-license.txt")).expect("embed project license");
-    tauri_build::build()
 }
