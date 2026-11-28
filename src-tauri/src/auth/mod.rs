@@ -1,5 +1,3 @@
-mod browser;
-mod cdp;
 mod protect;
 
 use crate::{platform, storage};
@@ -7,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt, fs,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
@@ -18,8 +16,6 @@ type Result<T> = std::result::Result<T, AuthError>;
 const AUTH_FILE: &str = "login.dpapi";
 const LOGIN_PROFILE: &str = "private/login-browser";
 const MAX_FILE: u64 = 64 * 1024;
-const CLEANUP_WARNING: &str =
-    "登录浏览器的临时资料尚未清理，请关闭该浏览器；下次启动或登录前会重试";
 
 #[derive(Debug)]
 pub enum AuthError {
@@ -29,10 +25,14 @@ pub enum AuthError {
     InvalidState,
     Busy,
     BrowserStart,
+    // 保留已停用的浏览器登录错误枚举值，兼容现有调用方。
+    #[allow(dead_code)]
     BrowserConnection,
+    #[allow(dead_code)]
     BrowserInUse,
     BrowserClear,
     CredentialsFormat,
+    #[allow(dead_code)]
     NotReady,
     Authentication,
     Interface,
@@ -52,10 +52,12 @@ impl fmt::Display for AuthError {
             Self::Protection => "无法加密或解密登录状态，请在原 Windows 用户下重试或重新登录",
             Self::InvalidState => "本机登录状态不完整或格式不兼容，请重新登录",
             Self::Busy => "已有登录操作，请先完成或取消；登录期间不能切换数据目录",
-            Self::BrowserStart => "无法启动登录浏览器，请确认已安装 Edge 或 Chrome",
+            Self::BrowserStart => {
+                "为避免触发杀毒软件误报，已移除自动浏览器登录。请直接粘贴浏览器的 auth_token 与 ct0 凭据登录"
+            }
             Self::BrowserConnection => "无法读取登录浏览器的专用资料，此次状态尚未保存；请关闭该浏览器后重试“已完成登录”",
             Self::BrowserInUse => "请先关闭登录用的浏览器窗口",
-            Self::BrowserClear => "无法清除登录浏览器资料，请关闭该浏览器后重试；应用已保存的登录状态保持不变",
+            Self::BrowserClear => "无法清除旧登录浏览器资料，请检查目录权限或关闭占用该目录的程序后重试",
             Self::CredentialsFormat => "auth_token 和 ct0 均不能为空，只能包含字母、数字、连字符、下划线或百分号，长度不能超过 4096",
             Self::NotReady => {
                 "尚未完成登录，专用资料中没有完整的 X 登录凭据；请完成浏览器登录并关闭窗口后重试"
@@ -65,7 +67,7 @@ impl fmt::Display for AuthError {
                 "X 的登录检查接口未返回可确认的账号，未保存此次状态；请稍后重试并反馈此提示"
             }
             Self::Network(_) => unreachable!(),
-            Self::RateLimit => "X 暂时限制请求，请稍后再点击“已完成登录”；此次状态尚未保存",
+            Self::RateLimit => "X 暂时限制请求，请稍后重试手动登录",
             Self::Proxy => {
                 "代理应为 http、https 或 socks5 地址及有效端口，不能包含账号、密码、路径或查询参数"
             }
@@ -267,50 +269,6 @@ fn validate_account(account: &Account) -> Result<()> {
     Ok(())
 }
 
-// Parse only X cookies; unrelated cookies and upstream error bodies never leave the backend.
-fn capture_cookies(value: &mut serde_json::Value) -> Result<Credentials> {
-    let mut result = Credentials {
-        auth_token: String::new(),
-        ct0: String::new(),
-    };
-    let cookies = value
-        .get_mut("cookies")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or(AuthError::BrowserConnection)?;
-    let mut invalid = false;
-    for cookie in cookies {
-        let accepted = matches!(cookie["domain"].as_str(), Some("x.com" | ".x.com"))
-            && cookie["path"] == "/"
-            && cookie["secure"] == true
-            && cookie["expires"]
-                .as_f64()
-                .is_none_or(|expiry| expiry <= 0.0 || expiry > now() as f64);
-        let field = match cookie["name"].as_str() {
-            Some("auth_token") if accepted => Some(&mut result.auth_token),
-            Some("ct0") if accepted => Some(&mut result.ct0),
-            _ => None,
-        };
-        if let Some(raw) = cookie["value"].as_str() {
-            if let Some(field) = field {
-                if !valid_token(raw) || (!field.is_empty() && field != raw) {
-                    invalid = true;
-                } else {
-                    *field = raw.to_owned();
-                }
-            }
-        } else if field.is_some() {
-            invalid = true;
-        }
-        if let Some(serde_json::Value::String(raw)) = cookie.get_mut("value") {
-            raw.zeroize();
-        }
-    }
-    if invalid || !valid_token(&result.auth_token) || !valid_token(&result.ct0) {
-        return Err(AuthError::NotReady);
-    }
-    Ok(result)
-}
-
 fn manual_credentials(
     auth_token: Zeroizing<String>,
     ct0: Zeroizing<String>,
@@ -337,7 +295,6 @@ fn platform_error(error: platform::PlatformError) -> AuthError {
     }
 }
 
-// The reader has exited before platform verification; no live browser can change the candidate.
 fn verify_candidate(
     credentials: Credentials,
     verify: impl FnOnce(&Credentials) -> Result<Account>,
@@ -373,124 +330,12 @@ fn verify_credentials(
     })
 }
 
-struct PendingLogin {
-    root: PathBuf,
-    profile: PathBuf,
-    browser: Option<Box<dyn browser::LoginBrowser>>,
-    proxy: String,
-}
-impl PendingLogin {
-    fn prepare(root: &Path, proxy: &str) -> Result<Self> {
-        ready(root)?;
-        let profile = root.join(LOGIN_PROFILE);
-        safe_profile(root, &profile)?;
-        fs::create_dir_all(&profile).map_err(|_| AuthError::Io)?;
-        safe_profile(root, &profile)?;
-        Ok(Self {
-            root: root.to_owned(),
-            profile,
-            browser: None,
-            proxy: proxy.to_owned(),
-        })
-    }
-    fn open(&mut self) -> Result<()> {
-        safe_profile(&self.root, &self.profile)?;
-        if browser::profile_in_use(&self.profile)? {
-            return Err(AuthError::BrowserInUse);
-        }
-        self.browser = Some(Box::new(browser::Browser::open(
-            &self.profile,
-            &self.proxy,
-        )?));
-        Ok(())
-    }
-    fn require_idle(&mut self) -> Result<()> {
-        safe_profile(&self.root, &self.profile)?;
-        if self
-            .browser
-            .as_mut()
-            .ok_or(AuthError::BrowserConnection)?
-            .in_use(&self.profile)?
-        {
-            return Err(AuthError::BrowserInUse);
-        }
-        Ok(())
-    }
-    fn verify(&mut self, session: &mut platform::Session) -> Result<SavedLogin> {
-        let credentials = self
-            .browser
-            .as_mut()
-            .ok_or(AuthError::BrowserConnection)?
-            .read(&self.profile)?;
-        verify_credentials(&self.root, &self.proxy, session, credentials)
-    }
-    fn commit(&mut self, saved: &SavedLogin) -> Result<()> {
-        self.require_idle()?;
-        save(&self.root, saved)
-    }
-}
-
-fn cleanup_profile(
-    root: &Path,
-    profile: &Path,
-    remove: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<()> {
-    safe_legacy_profile(root, profile)?;
-    remove(profile).map_err(|_| AuthError::Io)
-}
-
-// The retained directory itself is the retry record. Only immediate owned profiles are scanned.
-fn retry_cleanup(
-    root: &Path,
-    active: Option<&Path>,
-    mut remove: impl FnMut(&Path) -> std::io::Result<()>,
-) -> Result<()> {
-    let parent = root.join("temporary");
-    check(&parent)?;
-    if !parent.exists() {
-        return Ok(());
-    }
-    let mut failed = false;
-    for entry in fs::read_dir(parent).map_err(|_| AuthError::Io)? {
-        let path = entry.map_err(|_| AuthError::Io)?.path();
-        if active == Some(path.as_path())
-            || !path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("xarchive-login-"))
-        {
-            continue;
-        }
-        if cleanup_profile(root, &path, &mut remove).is_err() {
-            failed = true;
-        }
-    }
-    if failed { Err(AuthError::Io) } else { Ok(()) }
-}
-
-fn safe_legacy_profile(root: &Path, profile: &Path) -> Result<()> {
-    if profile.parent() != Some(root.join("temporary").as_path())
-        || !profile
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("xarchive-login-"))
-    {
-        return Err(AuthError::Data);
-    }
-    safe_profile_tree(profile)
-}
-
-fn safe_profile(root: &Path, profile: &Path) -> Result<()> {
-    if profile != root.join(LOGIN_PROFILE) {
-        return Err(AuthError::Data);
-    }
-    safe_profile_tree(profile)
-}
-
 fn safe_profile_tree(profile: &Path) -> Result<()> {
     check(profile)?;
     if !profile.exists() {
         return Ok(());
     }
-    // Refuse recursive removal if anything within the owned profile is a reparse path.
+    // 删除旧资料前校验整个目录树，拒绝符号链接和会重定向的重解析点。
     let mut directories = vec![profile.to_owned()];
     while let Some(directory) = directories.pop() {
         for entry in fs::read_dir(directory).map_err(|_| AuthError::Io)? {
@@ -505,14 +350,11 @@ fn safe_profile_tree(profile: &Path) -> Result<()> {
 }
 
 #[derive(Default)]
-pub struct LoginManager {
-    pending: Option<PendingLogin>,
-    cleanup_warning: Option<String>,
-}
+pub struct LoginManager {}
 
 impl LoginManager {
     pub fn is_pending(&self) -> bool {
-        self.pending.is_some()
+        false
     }
 
     pub fn status(&mut self, root: &Path) -> Result<LoginStatus> {
@@ -524,113 +366,40 @@ impl LoginManager {
             account: login.as_ref().map(|value| value.account.clone()),
             verified_at: login.as_ref().map(|value| value.verified_at),
             proxy: settings.proxy,
-            cleanup_warning: self.cleanup_warning.clone(),
+            cleanup_warning: None,
         })
     }
 
-    pub fn retry_cleanup(&mut self, root: &Path) {
-        self.cleanup_warning = retry_cleanup(
-            root,
-            self.pending.as_ref().map(|p| p.profile.as_path()),
-            |path| match browser::profile_in_use(path) {
-                Ok(false) => fs::remove_dir_all(path),
-                _ => Err(std::io::ErrorKind::PermissionDenied.into()),
-            },
-        )
-        .err()
-        .map(|_| CLEANUP_WARNING.to_owned());
-        if self.cleanup_warning.is_some() {
-            eprintln!("{CLEANUP_WARNING}");
-        }
-    }
-
-    fn release(&mut self) {
-        // Drop only our handle. Keep cache and X device trust, including on cancel/exit.
-        self.pending = None;
-    }
+    pub fn retry_cleanup(&mut self, _root: &Path) {}
 
     pub fn clear_browser_profile(&mut self, root: &Path) -> Result<()> {
-        self.clear_browser_profile_with(root, browser::profile_in_use)
+        self.clear_profile(root)
     }
 
-    fn clear_browser_profile_with(
-        &mut self,
-        root: &Path,
-        probe: impl FnOnce(&Path) -> Result<bool>,
-    ) -> Result<()> {
-        ready(root)?;
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.root != root)
-        {
-            return Err(AuthError::Busy);
-        }
+    pub fn clear_profile(&mut self, root: &Path) -> Result<()> {
         let profile = root.join(LOGIN_PROFILE);
-        safe_profile(root, &profile)?;
-        if profile.exists() {
-            let busy = match self.pending.as_mut() {
-                Some(pending) => pending
-                    .browser
-                    .as_mut()
-                    .ok_or(AuthError::BrowserConnection)?
-                    .in_use(&profile)?,
-                None => probe(&profile)?,
-            };
-            if busy {
-                return Err(AuthError::BrowserInUse);
-            }
-            // Validate the complete tree again before deleting exactly this directory.
-            safe_profile(root, &profile)?;
-            fs::remove_dir_all(&profile).map_err(|_| AuthError::BrowserClear)?;
+        safe_profile_tree(&profile)?;
+        if !profile.exists() {
+            return Ok(());
         }
-        self.release();
-        Ok(())
-    }
-
-    pub fn begin(&mut self, root: &Path, proxy: &str) -> Result<LoginStatus> {
-        if self.is_pending() {
-            return Err(AuthError::Busy);
+        ready(root)?;
+        match fs::remove_dir_all(&profile) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(AuthError::BrowserClear),
         }
-        let proxy = validate_proxy(proxy)?;
-        self.retry_cleanup(root);
-        let bytes = serde_json::to_vec(&Settings {
-            proxy: proxy.clone(),
-        })
-        .map_err(|_| AuthError::Io)?;
-        let mut pending = PendingLogin::prepare(root, &proxy)?;
-        pending.open()?;
-        atomic_write(&root.join("settings.json"), &bytes)?;
-        self.pending = Some(pending);
-        // Unreadable previous state must not prevent re-login; do not decrypt it here.
-        Ok(LoginStatus {
-            saved: false,
-            pending: true,
-            account: None,
-            verified_at: None,
-            proxy,
-            cleanup_warning: self.cleanup_warning.clone(),
-        })
     }
 
-    pub fn confirm(&mut self, root: &Path, session: &mut platform::Session) -> Result<LoginStatus> {
-        self.confirm_with(root, |pending| pending.verify(session))
+    pub fn begin(&mut self, _root: &Path, _proxy: &str) -> Result<LoginStatus> {
+        Err(AuthError::BrowserStart)
     }
 
-    fn confirm_with(
+    pub fn confirm(
         &mut self,
-        root: &Path,
-        verify: impl FnOnce(&mut PendingLogin) -> Result<SavedLogin>,
+        _root: &Path,
+        _session: &mut platform::Session,
     ) -> Result<LoginStatus> {
-        let pending = self.pending.as_mut().ok_or(AuthError::NotReady)?;
-        if pending.root != root {
-            return Err(AuthError::Busy);
-        }
-        pending.require_idle()?;
-        let saved = verify(pending)?;
-        pending.commit(&saved)?;
-        self.release();
-        self.status(root)
+        Err(AuthError::BrowserStart)
     }
 
     pub fn manual(
@@ -654,9 +423,6 @@ impl LoginManager {
         ct0: Zeroizing<String>,
         verify: impl FnOnce(Credentials) -> Result<SavedLogin>,
     ) -> Result<LoginStatus> {
-        if self.is_pending() {
-            return Err(AuthError::Busy);
-        }
         ready(root)?;
         let proxy = validate_proxy(proxy)?;
         let saved = verify(manual_credentials(auth_token, ct0)?)?;
@@ -669,7 +435,6 @@ impl LoginManager {
     }
 
     pub fn cancel(&mut self, root: &Path) -> Result<LoginStatus> {
-        self.release();
         self.status(root)
     }
 }
