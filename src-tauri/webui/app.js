@@ -249,7 +249,9 @@ function showDialog(title, contents, cls = '') {
 }
 
 function closeDialog() {
-  if (dialogBody.getAttribute('aria-busy') !== 'true') dialog.close();
+  if (dialogBody.getAttribute('aria-busy') === 'true') return;
+  dialogBody.querySelector('video')?.pause();
+  dialog.close();
 }
 
 function confirmAction(title, message, label, work, danger = false) {
@@ -416,8 +418,8 @@ function syncChrome() {
   const jobs = activeJobs();
   const jobTitle = { archive: '归档中', export: '导出中', layout: '整理中', legacy: '导入中' };
   const status = [
-    [login?.pending ? '等待登录确认' : login?.saved ? '@' + (login.account?.screen_name || '已登录') : login ? '未登录' : '正在读取登录状态',
-      'user', login?.pending ? 'warn' : login?.saved ? 'ok' : '', 'overview-login'],
+    [login?.saved ? (login.account?.screen_name ? '@' + login.account.screen_name : '已登录') : login ? '未登录' : '正在读取登录状态',
+      'user', login?.saved ? 'ok' : '', 'overview-login'],
     [state.network?.route || '网络路线待确认', 'network', '', 'overview-network'],
     [state.storage ? '本机 ' + bytes(state.storage.bytes) : '本机数据待确认', 'drive', '', 'overview-storage'],
     [jobs.length ? jobs.map(key => jobTitle[key]).join(' · ') + (count ? ' · 排队 ' + count : '') : count ? '排队 ' + count + ' · ' + queueLabel() : queueLabel(),
@@ -838,19 +840,30 @@ function originalTweet(item) {
   return 'https://x.com/' + (/^[\w]{1,15}$/.test(author) ? author + '/status/' : 'i/web/status/') + item.tweetId;
 }
 
-function openMedia(item) {
+function mediaPreview(item) {
   let media;
+  const hasMedia = ['image', 'video', 'gif'].includes(item.kind);
   const playable = item.kind === 'video' || item.kind === 'gif' && item.mime !== 'image/gif';
-  if (item.id != null && ['image', 'video', 'gif'].includes(item.kind)) {
-    media = el(playable ? 'video' : 'img');
-    if (playable) {
-      media.controls = true;
-      media.preload = 'metadata';
-      media.playsInline = true;
-      media.muted = item.kind === 'gif';
-      media.loop = item.kind === 'gif';
-    } else media.alt = '归档图片原图';
-    media.src = mediaURL(item.id);
+  if (hasMedia) {
+    const placeholder = el('div', 'media-unavailable', icon('image'),
+      el('strong', '', '无法加载此媒体'), el('p', '', '本地文件可能已移动、删除或损坏。'));
+    placeholder.setAttribute('role', 'status');
+    media = el('div', 'preview-media');
+    if (item.id == null) {
+      media.append(placeholder);
+    } else {
+      const player = el(playable ? 'video' : 'img');
+      if (playable) {
+        player.controls = true;
+        player.preload = 'metadata';
+        player.playsInline = true;
+        player.muted = item.kind === 'gif';
+        player.loop = item.kind === 'gif';
+      } else player.alt = '归档图片原图';
+      player.addEventListener('error', () => player.replaceWith(placeholder), { once: true });
+      player.src = mediaURL(item.id);
+      media.append(player);
+    }
   }
   const original = originalTweet(item);
   const link = original && el('a', '', '查看原推');
@@ -863,15 +876,50 @@ function openMedia(item) {
     el('h3', '', item.displayName || (item.author ? '@' + item.author : '推文')),
     el('p', 'help', [item.displayName && item.author ? '@' + item.author : '', dateTime(item.date)].filter(Boolean).join(' · ')),
     el('p', 'tweet-text', item.text || '这条推文没有归档正文。'), link);
-  const preview = media ? el('div', 'preview-grid', el('div', 'preview-media', media), meta) : meta;
-  media?.addEventListener('error', () => media.replaceWith(notice('无法读取此媒体文件。', true)), { once: true });
-  showDialog(media ? '媒体预览' : '推文详情', [preview], media ? 'lightbox' : '');
+  return { title: media ? '媒体预览' : '推文详情', content: media ? el('div', 'preview-grid', media, meta) : meta };
+}
+
+function openMedia(items, index) {
+  const preview = el('div', 'lightbox-content');
+  const position = el('span', 'lightbox-position');
+  position.setAttribute('aria-live', 'polite');
+  position.tabIndex = -1;
+  const previous = button('上一条', () => move(-1), { symbol: 'prev', cls: 'lightbox-previous', title: '上一条（←）' });
+  const next = button('下一条', () => move(1), { symbol: 'next', cls: 'lightbox-next', title: '下一条（→）' });
+  const controls = el('footer', 'lightbox-nav', previous, position, next);
+
+  function render(content) {
+    preview.replaceChildren(content);
+    position.textContent = (index + 1) + ' / ' + items.length;
+    previous.disabled = index === 0;
+    next.disabled = index === items.length - 1;
+  }
+
+  function move(step) {
+    const target = index + step;
+    if (target < 0 || target >= items.length) return;
+    const focused = document.activeElement;
+    const focusWasInPreview = preview.contains(focused);
+    preview.querySelector('video')?.pause();
+    index = target;
+    const { title, content } = mediaPreview(items[index]);
+    $('#dialog-title').textContent = title;
+    render(content);
+    if (focusWasInPreview || (focused === previous && previous.disabled) || (focused === next && next.disabled)) {
+      position.focus({ preventScroll: true });
+    }
+    dialog.scrollTop = 0;
+  }
+
+  const { title, content } = mediaPreview(items[index]);
+  render(content);
+  showDialog(title, [preview, controls], 'lightbox');
 }
 
 function galleryCards(rows) {
   if (!rows.length) return el('p', 'empty', '当前筛选没有匹配的媒体或推文。');
-  return el('div', 'gallery', rows.map(row => {
-    const item = mediaInfo(row);
+  const items = rows.map(mediaInfo);
+  return el('div', 'gallery', items.map((item, index) => {
     const image = (item.kind === 'image' || item.kind === 'gif' && item.mime === 'image/gif') && item.id != null;
     const moving = item.kind === 'video' || item.kind === 'gif';
     const thumb = el('span', 'thumb', icon(image ? 'image' : moving ? 'play' : 'text'));
@@ -880,13 +928,13 @@ function galleryCards(rows) {
       picture.alt = '';
       picture.loading = 'lazy';
       picture.decoding = 'async';
-      picture.src = mediaURL(item.id);
       picture.addEventListener('error', () => picture.remove(), { once: true });
+      picture.src = mediaURL(item.id);
       thumb.append(picture);
     }
     thumb.append(el('span', 'media-kind', mediaTypes[item.kind] ?? item.kind));
     const account = item.author || item.account;
-    const control = button('', () => openMedia(item), { cls: 'media-card' });
+    const control = button('', () => openMedia(items, index), { cls: 'media-card' });
     control.replaceChildren(thumb, el('span', 'media-caption',
       el('strong', '', account ? '@' + account : '归档推文'),
       el('span', 'line-clamp', item.text || '无正文'),
@@ -1582,9 +1630,9 @@ function applyLogin(value) {
 }
 
 function overviewLogin() {
-  const [panel, contents] = card('登录', 'user', 'overview-login');
-  const display = el('div', 'stack');
-  const feedback = el('div', 'stack');
+  const [panel, contents] = card('手动凭据登录', 'user', 'overview-login');
+  const display = el('div', 'login-status');
+  const feedback = el('div', 'login-feedback');
   const auth = input('password');
   const csrf = input('password');
   for (const control of [auth, csrf]) {
@@ -1593,53 +1641,54 @@ function overviewLogin() {
     control.required = true;
   }
   const proxy = () => $('#proxy')?.value.trim() ?? state.login?.proxy ?? '';
-  const begin = lock(action('在浏览器中登录', async () => {
-    applyLogin(await post('/api/login/begin', { proxy: proxy() }));
-  }, { cls: 'primary' }, feedback));
-  const confirm = action('确认登录', async () => {
-    applyLogin(await post('/api/login/confirm'));
-    await refreshConnection();
-  }, { cls: 'primary' }, feedback);
-  const cancel = action('取消登录', async () => applyLogin(await post('/api/login/cancel')), undefined, feedback);
-  const manualSave = lock(button('核对并保存凭据', () => {}));
+  const manualSave = lock(button('验证并保存凭据', () => {}, { cls: 'primary' }));
   manualSave.type = 'submit';
   const saveCredential = async () => {
-    if (!auth.value.trim() || !csrf.value.trim()) throw new Error('请填写 auth_token 和 ct0');
-    applyLogin(await post('/api/login/manual', { auth_token: auth.value.trim(), ct0: csrf.value.trim(), proxy: proxy() }));
+    const auth_token = auth.value.trim();
+    const ct0 = csrf.value.trim();
+    if (!auth_token || !ct0) throw new Error('请填写 auth_token 和 ct0');
+    const result = checkResponse(await post('/api/login/manual', { auth_token, ct0, proxy: proxy() }));
     auth.value = csrf.value = '';
+    applyLogin(result);
+    feedback.replaceChildren(notice('已验证并保存凭据。'));
     await refreshConnection();
   };
-  const clear = lock(button('清除登录浏览器资料', () => confirmAction('清除登录浏览器资料',
-    '请先关闭独立登录浏览器。清除后，下次打开独立浏览器时需要重新登录。', '确认清除', async () => {
-      checkResponse(await post('/api/login/clear-profile'));
-      await refreshConnection();
-      dialog.close();
-      notify('已清除登录浏览器资料');
-    }, true)));
-  const form = el('form', 'stack', field('auth_token', auth), field('ct0', csrf), el('div', 'actions', manualSave));
+  const form = el('form', 'stack', el('div', 'fields', field('auth_token', auth), field('ct0', csrf)),
+    el('div', 'actions', manualSave));
   form.addEventListener('submit', event => { event.preventDefault(); void run(manualSave, saveCredential, feedback); });
-  const manual = details('手动凭据', form);
+  const guide = el('ol', 'login-steps',
+    el('li', '', '在自己的浏览器登录 X，打开 ', el('code', '', 'https://x.com'), '，按 ', el('kbd', '', 'F12'), '。'),
+    el('li', '', '在开发者工具中选择 Application（应用）→ Cookies → ', el('code', '', 'https://x.com'), '。'),
+    el('li', '', '从 Value（值）列复制 ', el('code', '', 'auth_token'), ' 和 ', el('code', '', 'ct0'), '，分别粘贴到下方再提交。'));
+  const manual = details('更新/更换凭据', el('div', 'stack', guide,
+    el('p', 'help', '为减少杀毒软件误报，XArchive 不再自动启动或读取浏览器。凭据仅通过本机 Windows DPAPI 加密保存。'), form));
+  const summary = manual.firstElementChild;
+  let wasSaved;
   manual.addEventListener('toggle', () => { if (!manual.open) auth.value = csrf.value = ''; });
   panel.update = () => {
     const login = state.login;
+    const saved = Boolean(login?.saved);
     const controlsReady = Boolean(state.storage?.initialized);
-    if (displaySignature(display, [login, controlsReady])) {
-      const title = login?.pending ? '请在独立浏览器中完成登录，关闭浏览器后回到这里确认。'
-        : login?.saved ? '已保存 @' + (login.account?.screen_name || '当前账号') + ' 的登录状态。'
-          : controlsReady ? '使用独立浏览器登录 X，授权本机归档。' : '请先初始化本机数据目录。';
-      display.replaceChildren(el('p', 'caption', title), el('p', 'help', '验证时间  ' + dateTime(login?.verified_at)),
-        ...[login?.cleanup_warning && notice(login.cleanup_warning, true)].filter(Boolean));
+    const account = login?.account?.screen_name;
+    if (displaySignature(display, [saved, account, login?.verified_at, controlsReady])) {
+      display.replaceChildren(...[
+        el('p', 'caption', el('strong', '', saved ? '已登录' + (account ? ' @' + account : '') : '未登录')),
+        saved && el('p', 'help', '验证时间 ' + dateTime(login.verified_at)),
+        !controlsReady && el('p', 'help', '请先初始化本机数据目录。')
+      ].filter(Boolean));
     }
-    begin.hidden = Boolean(login?.pending);
-    begin.dataset.unavailable = String(!controlsReady);
-    manualSave.dataset.unavailable = String(!controlsReady || login?.pending);
-    clear.dataset.unavailable = String(!controlsReady || login?.pending);
-    confirm.hidden = cancel.hidden = !login?.pending;
-    manual.hidden = !controlsReady || Boolean(login?.pending);
+    if (wasSaved !== saved) {
+      const focusWasInForm = form.contains(document.activeElement);
+      summary.hidden = !saved;
+      manual.open = !saved;
+      wasSaved = saved;
+      if (saved && focusWasInForm) summary.focus({ preventScroll: true });
+    }
+    auth.disabled = csrf.disabled = !controlsReady;
+    manualSave.dataset.unavailable = String(!controlsReady);
     updateLocks();
   };
-  contents.append(display, el('div', 'actions', begin, confirm, cancel), manual,
-    el('div', 'actions', clear), feedback);
+  contents.append(display, manual, feedback);
   return panel;
 }
 
@@ -2012,11 +2061,24 @@ $('#enqueue-all').addEventListener('click', event => run(event.currentTarget, en
 $('#about').addEventListener('click', openAbout);
 $('#shutdown').addEventListener('click', requestShutdown);
 $('#close-dialog').addEventListener('click', closeDialog);
+document.addEventListener('keydown', event => {
+  if (!dialog.open || !dialog.classList.contains('lightbox') || event.ctrlKey || event.altKey || event.metaKey) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeDialog();
+  } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    event.preventDefault();
+    const direction = event.key === 'ArrowLeft' ? '.lightbox-previous' : '.lightbox-next';
+    dialogBody.querySelector(direction)?.click();
+  }
+}, { capture: true });
 dialog.addEventListener('cancel', event => {
   if (dialogBody.getAttribute('aria-busy') === 'true') event.preventDefault();
 });
 dialog.addEventListener('close', () => {
-  if (!dialog.open) dialogBody.replaceChildren();
+  if (dialog.open) return;
+  dialogBody.querySelector('video')?.pause();
+  dialogBody.replaceChildren();
 });
 syncChrome();
 void boot();
