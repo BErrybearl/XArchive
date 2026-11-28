@@ -108,13 +108,6 @@ try {
             $texts.Add("### Rust / $($pkg.name) $($pkg.version) / $($notice.Name)`n`n来源：$($notice.Source)`n`n~~~~text`n$($notice.Text)`n~~~~")
         }
     }
-    $frontRaw = & node.exe scripts/collect-frontend-notices.mjs
-    if ($LASTEXITCODE -ne 0) { throw '前端许可收集失败，未更新清单。' }
-    $front = ($frontRaw -join "`n") | ConvertFrom-Json -Depth 100
-    foreach ($pkg in $front.packages) {
-        $rows.Add([pscustomobject]@{ Ecosystem = $pkg.scope; Name = $pkg.name; Version = $pkg.version; License = $(if ($pkg.license) { $pkg.license } else { '待人工核对（无 license 字段）' }); Repository = $pkg.repository; NoticeCount = @($pkg.notices).Count })
-        foreach ($notice in $pkg.notices) { $texts.Add("### 前端 / $($pkg.name) $($pkg.version) / $($notice.name)`n`n~~~~text`n$($notice.text.TrimEnd())`n~~~~") }
-    }
     $output = Join-Path $repo 'THIRD_PARTY_NOTICES.md'
     $old = [IO.File]::ReadAllText($output)
     $marker = '<!-- GENERATED-DEPENDENCIES -->'
@@ -127,7 +120,7 @@ try {
     $lines.Add($upstream)
     $lines.Add("`n$marker`n`n## 新版依赖清单`n")
     $lines.Add("由 scripts/generate-notices.ps1 从锁定依赖、本地许可文件及带来源的 SPDX 标准模板生成。Rust 目标：$target，默认 release 功能；用 metadata 与 cargo tree 的 normal/build 边交叉筛选，排除 dev/test 和其他平台依赖。含构建脚本与过程宏所需 crate；编译参与不等于所有代码都链接进 EXE。")
-    $lines.Add('前端按 Vite 产物实际保留的模块筛选 package-lock.json 与 node_modules；生产依赖沿 dependencies 解析，不包含开发工具。若开发声明中的包有运行代码实际进入产物（如 Svelte runtime），单独标注为“前端运行时补充”。许可表达式按原字段分组，不替发布者选择 OR 分支。')
+    $lines.Add('WebUI 源码直接嵌入 EXE，无第三方前端运行时依赖。许可表达式按原字段分组，由发布者核对适用的 OR 分支。')
     $lines.Add('上游 MIT 全文已嵌入本文件。下列许可文本优先来自已安装包及其 workspace；缺失时回退 scripts/license-templates 中有固定来源及 SHA-256 的标准全文。模板占位符不代表该包原始版权声明，署名和上游附件仍需发布者核对。原生内嵌组件（如 libsqlite3-sys 的 SQLite）及许可附件完整性仍需在正式发布前人工复核，新版自身许可见根目录 LICENSE。')
     $missing = @($rows | Where-Object License -like '待人工核对*')
     $missingText = @($rows | Where-Object NoticeCount -eq 0)
@@ -157,7 +150,7 @@ try {
     $document = ($lines -join "`n").Replace("`r`n", "`n")
     $document = [regex]::Replace($document, '(?m)[\t ]+$', '').TrimEnd() + "`n"
     [IO.File]::WriteAllText($output, $document, [Text.UTF8Encoding]::new($false))
-    Write-Host "已生成 THIRD_PARTY_NOTICES.md：Rust $(@($rows | Where-Object Ecosystem -eq 'Rust').Count) 项，前端 $($front.packages.Count) 项；无 license 字段 $($missing.Count) 项。"
+    Write-Host "已生成 THIRD_PARTY_NOTICES.md：Rust $($rows.Count) 项；无 license 字段 $($missing.Count) 项。"
     Write-Host "未找到许可全文：$($missingText.Count) 项；详见清单的“需人工核对”。"
     $missing | ForEach-Object { Write-Warning "$($_.Ecosystem) $($_.Name) $($_.Version)：需人工核对" }
 } finally { Pop-Location }
