@@ -103,12 +103,20 @@ pub(super) fn migration_fixture(root: &Path, version: i64) -> Connection {
         )
         .unwrap();
     }
+    if version >= 6 {
+        c.execute_batch(include_str!("layout-schema.sql")).unwrap();
+        c.execute("UPDATE media_sources SET sequence=42 WHERE source_id=9", [])
+            .unwrap();
+    }
+    if version >= 7 {
+        c.execute_batch(include_str!("v7-schema.sql")).unwrap();
+    }
     c
 }
 
 #[test]
-fn migration_chain_v1_through_v5_to_v6_preserves_data_and_backs_up_once() {
-    for version in 1..=5 {
+fn migration_chain_v1_through_v6_to_v7_preserves_data_and_backs_up_once() {
+    for version in 1..=6 {
         let d = isolated_directory();
         let c = migration_fixture(d.path(), version);
         // Read-only paths leave the old index untouched.
@@ -125,8 +133,41 @@ fn migration_chain_v1_through_v5_to_v6_preserves_data_and_backs_up_once() {
             s.connection
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            6
+            7
         );
+        let indexes = [
+            (
+                "sources_by_target_type",
+                "target_user_id,media_type,entity_id",
+            ),
+            ("sources_by_target_entity", "target_user_id,entity_id"),
+            ("retries_by_target_status", "target_user_id,status,tweet_id"),
+            ("run_history_by_time", "finished_at"),
+            ("run_history_by_target", "target_user_id,finished_at"),
+        ];
+        for (index, columns) in indexes {
+            let actual: String = s.connection.query_row(
+                "SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_index_info(?1) ORDER BY seqno)",
+                [index],
+                |r| r.get(0),
+            ).unwrap();
+            assert_eq!(actual, columns, "{index}");
+        }
+        if version == 6 {
+            let previous_sequence: i64 = s
+                .connection
+                .query_row(
+                    "SELECT sequence FROM media_sources WHERE source_id=9",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(previous_sequence, 42);
+        }
+        // The migration script itself tolerates a second execution.
+        s.connection
+            .execute_batch(include_str!("v7-schema.sql"))
+            .unwrap();
         assert_eq!(s.connection.query_row("SELECT t.text FROM tweets t JOIN media_sources m USING(tweet_id) WHERE m.source_id=9 AND m.entity_id=7", [], |r| r.get::<_, String>(0)).unwrap(), "保留文本");
         assert_eq!(
             s.connection
@@ -200,12 +241,17 @@ fn migration_chain_v1_through_v5_to_v6_preserves_data_and_backs_up_once() {
 
 #[test]
 fn migration_chain_failure_rolls_back_every_step_and_keeps_original_wal_backup() {
-    for version in 1..=5 {
-        // Fail at intermediate steps and at the v6 layout step, rolling back
-        // ALTER TABLE as well as all previous steps in the same transaction.
-        for collision in ["account_profiles", "export_files", "storage_layout"] {
+    for version in 1..=6 {
+        // Fail at intermediate steps and at v7 after two indexes were created.
+        for collision in [
+            "account_profiles",
+            "export_files",
+            "storage_layout",
+            "retries_by_target_status",
+        ] {
             if version >= 4 && collision == "account_profiles"
                 || version >= 5 && collision == "export_files"
+                || version >= 6 && collision == "storage_layout"
             {
                 continue;
             }
@@ -262,7 +308,7 @@ fn migration_chain_failure_rolls_back_every_step_and_keeps_original_wal_backup()
 }
 
 #[test]
-fn new_and_existing_empty_databases_get_complete_v6_without_backup() {
+fn new_and_existing_empty_databases_get_complete_v7_without_backup() {
     for existing in [false, true] {
         let d = isolated_directory();
         if existing {
@@ -273,11 +319,11 @@ fn new_and_existing_empty_databases_get_complete_v6_without_backup() {
             s.connection
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            6
+            7
         );
         s.connection
             .prepare(
-                "SELECT * FROM account_profiles,workspace_state,export_directories,export_files",
+                "SELECT * FROM account_profiles,workspace_state,export_directories,export_files,run_history,ui_preferences",
             )
             .unwrap();
         assert_eq!(fs::read_dir(d.path().join("temporary")).unwrap().count(), 0);
@@ -288,7 +334,7 @@ fn new_and_existing_empty_databases_get_complete_v6_without_backup() {
 fn unknown_or_future_database_versions_are_rejected_before_any_write() {
     for (application_id, version) in [
         (APPLICATION_ID, 0),
-        (APPLICATION_ID, 7),
+        (APPLICATION_ID, 8),
         (APPLICATION_ID, 99),
         (42, 3),
     ] {
@@ -582,4 +628,465 @@ fn saved_location_keeps_media_after_the_portable_directory_moves() {
 
     fs::write(moved.join("location.json"), br#"{"path":"../outside"}"#).unwrap();
     assert!(read_location(&moved.join("location.json"), PathBuf::new()).is_err());
+}
+
+#[test]
+fn archived_accounts_batch_counts_match_across_schema_versions() {
+    for version in 1..=7 {
+        let dir = isolated_directory();
+        let c = migration_fixture(dir.path(), version);
+        c.execute_batch(
+            "INSERT INTO users VALUES('a','Alpha',NULL),('b','beta',NULL),('author','metadata',NULL);
+             INSERT INTO archives(target_user_id) VALUES('a');
+             INSERT INTO tweets VALUES('second','author','正文',NULL);
+             INSERT INTO archive_tweets VALUES('keep','second'),('a','tweet');
+             INSERT INTO media_entities(entity_id,target_user_id,sha256,byte_length,relative_path,mime_type)
+             SELECT 8,'keep',sha256,4,'media/eight.bin',mime_type FROM media_entities WHERE entity_id=7;
+             INSERT INTO media_entities(entity_id,target_user_id,sha256,byte_length,relative_path,mime_type)
+             SELECT 10,'keep',sha256,12,'media/unreferenced.bin',mime_type FROM media_entities WHERE entity_id=7;
+             INSERT INTO media_sources(target_user_id,tweet_id,media_key,entity_id,original_filename,original_url,media_type)
+             VALUES('keep','second','reuse',7,'reuse.jpg','','image'),
+                   ('keep','second','new',8,'new.jpg','','image');",
+        ).unwrap();
+        if version >= 2 {
+            c.execute_batch(
+                "INSERT INTO archive_retries VALUES
+                    ('keep','tweet','pending','image','{}',1,'等待','pending'),
+                    ('keep','second','failed','video','{}',3,'失败','failed'),
+                    ('a','tweet','other','gif','{}',0,'等待','pending');
+                 INSERT INTO archive_checkpoints(target_user_id,mode,completed_at) VALUES
+                    ('keep','full:UserMedia:old',10),('keep','full:UserMedia:all',20),
+                    ('keep','full:UserTweets:all',20),('b','full:UserMedia:all',30),
+                    ('b','full:UserTweets:all',31);",
+            )
+            .unwrap();
+        }
+        if version >= 3 {
+            c.execute(
+                "INSERT INTO archive_runs(target_user_id,last_full_at,last_incremental_at,full_scope,summary)
+                 VALUES('keep',15,50,NULL,'保留摘要'),('a',12,40,'custom','显式范围')",
+                [],
+            ).unwrap();
+        }
+        if version >= 4 {
+            c.execute_batch(
+                "INSERT INTO media_sources(target_user_id,tweet_id,media_key,entity_id,original_filename,original_url,media_type)
+                 VALUES('a','tweet','shared',7,'shared.jpg','','image');
+                 UPDATE account_profiles SET screen_name='previous' WHERE target_user_id='keep';
+                 INSERT INTO account_profiles VALUES('alpha',NULL,'{}'),('gamma',NULL,'{}');",
+            ).unwrap();
+            // Valid saved options are loaded as well as the aggregate stats.
+            c.execute(
+                "UPDATE archive_runs SET full_settings_json=?1 WHERE target_user_id='keep'",
+                [serde_json::to_string(&crate::archive::Settings {
+                    target: "kept".into(),
+                    ..Default::default()
+                })
+                .unwrap()],
+            )
+            .unwrap();
+        }
+
+        let accounts = list_archived_accounts(dir.path()).unwrap();
+        let names: Vec<_> = accounts.iter().map(|a| a.screen_name.as_str()).collect();
+        assert_eq!(
+            names,
+            match version {
+                1 => vec!["Alpha", "kept"],
+                2 | 3 => vec!["Alpha", "beta", "kept"],
+                _ => vec!["Alpha", "beta", "gamma", "kept"],
+            }
+        );
+        let alpha = &accounts[0];
+        assert_eq!(alpha.display_name, "Alpha");
+        assert_eq!(
+            (alpha.media, alpha.tweets, alpha.bytes),
+            if version >= 4 { (1, 1, 4) } else { (0, 1, 0) }
+        );
+        assert_eq!((alpha.pending, alpha.failed), (i64::from(version >= 2), 0));
+        assert_eq!(
+            alpha.full_scope.as_deref(),
+            (version >= 3).then_some("custom")
+        );
+        let kept = accounts.last().unwrap();
+        assert_eq!((kept.media, kept.tweets, kept.bytes), (2, 2, 8));
+        assert_eq!(
+            (kept.pending, kept.failed),
+            (i64::from(version >= 2), i64::from(version >= 2))
+        );
+        assert_eq!(
+            kept.full_scope.as_deref(),
+            (version >= 2).then_some("all:timeline1")
+        );
+        assert_eq!(
+            kept.last_full_at,
+            match version {
+                1 => None,
+                2 => Some(20),
+                _ => Some(15),
+            }
+        );
+        assert_eq!(kept.last_incremental_at, (version >= 3).then_some(50));
+        assert_eq!(
+            kept.summary,
+            match version {
+                1 => "",
+                2 => "上次全量已完成",
+                _ => "保留摘要",
+            }
+        );
+        assert_eq!(
+            kept.full_settings.as_ref().map(|s| s.target.as_str()),
+            (version >= 4).then_some("kept")
+        );
+        if version >= 2 {
+            let beta = &accounts[1];
+            assert_eq!(beta.full_scope.as_deref(), Some("all:timeline0"));
+            assert_eq!(beta.last_full_at, Some(30));
+            assert_eq!((beta.media, beta.tweets, beta.bytes), (0, 0, 0));
+        }
+        if version >= 4 {
+            let gamma = &accounts[2];
+            assert!(gamma.user_id.is_empty() && gamma.display_name.is_empty());
+            assert_eq!((gamma.media, gamma.tweets, gamma.bytes), (0, 0, 0));
+        }
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            version
+        );
+    }
+}
+
+#[test]
+fn text_tweet_counts_only_consider_sources_and_retries_in_the_selected_account() {
+    let dir = isolated_directory();
+    let c = migration_fixture(dir.path(), 6);
+    c.execute_batch(
+        "INSERT INTO users VALUES('other','other',NULL);
+         INSERT INTO archives(target_user_id) VALUES('other');
+         INSERT INTO tweets VALUES('retry_shared','keep','正文',NULL),('retry_own','keep','正文',NULL),
+                                  ('media_own','keep','正文',NULL),('text','keep','正文',NULL);
+         INSERT INTO archive_tweets VALUES('keep','retry_shared'),('other','tweet'),
+             ('other','retry_shared'),('other','retry_own'),('other','media_own'),('other','text');
+         INSERT INTO archive_retries VALUES
+             ('keep','retry_shared','one','image','{}',3,'失败','failed'),
+             ('other','retry_own','two','image','{}',0,'等待','pending');
+         INSERT INTO media_sources(target_user_id,tweet_id,media_key,entity_id,original_filename,original_url,media_type)
+             VALUES('other','media_own','own',7,'own.jpg','','image');",
+    ).unwrap();
+    drop(c);
+    let store = Store::open(dir.path()).unwrap();
+    for (account, text_count) in [("kept", 0), ("other", 3)] {
+        let rows = store.account_data(account).unwrap();
+        let text = rows
+            .iter()
+            .find(|row| row.scope == DeleteScope::TextTweets)
+            .unwrap();
+        assert_eq!((text.sources, text.files, text.bytes), (text_count, 0, 0));
+    }
+}
+
+#[test]
+fn query_failures_pages_and_filters_only_the_requested_account() {
+    let dir = isolated_directory();
+    let c = migration_fixture(dir.path(), 2);
+    c.execute_batch(
+        "INSERT INTO users VALUES('other','other',NULL);
+         INSERT INTO archives(target_user_id) VALUES('other');
+         INSERT INTO tweets VALUES('zz','keep','正文',NULL);
+         INSERT INTO archive_tweets VALUES('keep','zz'),('other','tweet');
+         INSERT INTO archive_retries VALUES
+             ('keep','tweet','a','image','{}',0,'等待','pending'),
+             ('keep','tweet','b','video','{}',3,'失败','failed'),
+             ('keep','zz','a','gif','{}',1,'重试','pending'),
+             ('other','tweet','a','gif','{}',0,'其他账号','pending');",
+    )
+    .unwrap();
+    drop(c);
+    drop(Store::open(dir.path()).unwrap());
+    let store = Store::open_readonly(dir.path()).unwrap();
+    let first = store.query_failures("@KEPT", Some("all"), 0, 0).unwrap();
+    assert_eq!(
+        (first.total, first.page, first.page_size, first.items.len()),
+        (3, 1, 1, 1)
+    );
+    assert_eq!(first.items[0].kind, "image");
+    assert!(!first.items[0].terminal);
+    let second = store.query_failures("keep", None, 2, 1).unwrap();
+    assert_eq!(second.items[0].kind, "video");
+    assert_eq!(second.items[0].attempts, 3);
+    assert!(second.items[0].terminal);
+    let pending = store
+        .query_failures("kept", Some("pending"), 1, 250)
+        .unwrap();
+    assert_eq!(
+        (pending.total, pending.page_size, pending.items.len()),
+        (2, 200, 2)
+    );
+    assert_eq!(pending.items[1].tweet_id, "zz");
+    let failed = store.query_failures("kept", Some("failed"), 1, 1).unwrap();
+    assert_eq!(failed.total, 1);
+    assert_eq!(failed.items[0].reason, "失败");
+    let beyond = store.query_failures("kept", None, u32::MAX, 200).unwrap();
+    assert_eq!(beyond.total, 3);
+    assert!(beyond.items.is_empty());
+    assert_eq!(store.query_failures("other", None, 1, 10).unwrap().total, 1);
+    assert_eq!(
+        store.query_failures("unknown", None, 1, 10).unwrap().total,
+        0
+    );
+    assert!(
+        store
+            .query_failures("kept", Some("unknown"), 1, 10)
+            .is_err()
+    );
+}
+
+#[test]
+fn run_history_records_every_field_and_paginates_by_account_and_kind() {
+    let dir = isolated_directory();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .connection
+        .execute_batch("INSERT INTO users VALUES('a','Alpha',NULL),('b','beta',NULL);")
+        .unwrap();
+    let mut run = NewRunHistory {
+        target_user_id: Some("a".into()),
+        screen_name: "Alpha".into(),
+        kind: "archive".into(),
+        mode: "full".into(),
+        started_at: 10,
+        finished_at: 20,
+        outcome: "complete".into(),
+        pages: 1,
+        added: 2,
+        reused: 3,
+        skipped: 4,
+        pending: 5,
+        failed: 6,
+        bytes: 7,
+        summary: "任务完成".into(),
+    };
+    let first = store.record_run_history(&run).unwrap();
+    let row = &store
+        .query_run_history(Some("@alpha"), Some("archive"), 1, 1)
+        .unwrap()
+        .items[0];
+    assert_eq!(
+        serde_json::to_value(row).unwrap(),
+        serde_json::json!({
+            "run_id": first, "target_user_id": "a", "screen_name": "Alpha", "kind": "archive",
+            "mode":"full", "started_at":10, "finished_at":20, "outcome":"complete", "pages":1,
+            "added":2, "reused":3, "skipped":4, "pending":5, "failed":6, "bytes":7, "summary":"任务完成"
+        })
+    );
+    run.target_user_id = Some("b".into());
+    run.screen_name = "beta".into();
+    let second = store.record_run_history(&run).unwrap();
+    run.kind = "export".into();
+    run.finished_at = 30;
+    let third = store.record_run_history(&run).unwrap();
+    assert!(first < second && second < third);
+    let latest = store.query_run_history(None, None, 0, 2).unwrap();
+    assert_eq!((latest.total, latest.page, latest.page_size), (3, 1, 2));
+    assert_eq!(
+        latest.items.iter().map(|r| r.run_id).collect::<Vec<_>>(),
+        [third, second]
+    );
+    let older = store.query_run_history(None, None, 2, 2).unwrap();
+    assert_eq!(older.items[0].run_id, first);
+    let filtered = store
+        .query_run_history(Some("BETA"), Some("archive"), 1, 20)
+        .unwrap();
+    assert_eq!(filtered.total, 1);
+    assert_eq!(filtered.items[0].run_id, second);
+    assert_eq!(
+        store
+            .query_run_history(None, Some("archive"), 1, 20)
+            .unwrap()
+            .total,
+        2
+    );
+
+    store
+        .connection
+        .execute_batch("UPDATE users SET screen_name='renamed' WHERE user_id='a';")
+        .unwrap();
+    let renamed = store
+        .query_run_history(Some("renamed"), None, 1, 20)
+        .unwrap();
+    assert_eq!(renamed.items[0].screen_name, "Alpha");
+    store
+        .connection
+        .execute_batch("DELETE FROM users WHERE user_id='a';")
+        .unwrap();
+    let deleted = store.query_run_history(Some("alpha"), None, 1, 20).unwrap();
+    assert_eq!(deleted.items[0].target_user_id, None);
+    assert_eq!(deleted.items[0].run_id, first);
+}
+
+#[test]
+fn query_media_combines_filters_and_orders_each_source_stably() {
+    let dir = isolated_directory();
+    let mut store = Store::open(dir.path()).unwrap();
+    let mut source = sample("101", "author");
+    source.published_at = Some("Wed Nov 05 12:30:00 +0000 2025");
+    source.text = Some("包含关键词");
+    source.original_filename = "100%_photo.jpg";
+    let first = store.save_media(&source, &b"photo"[..]).unwrap();
+    source.media_key = "photo-2";
+    source.original_filename = "second.jpg";
+    assert_eq!(
+        store.save_media(&source, &b"photo"[..]).unwrap().entity_id,
+        first.entity_id
+    );
+    let mut old = sample("100", "author");
+    old.published_at = Some("Fri Oct 31 10:00:00 +0000 2025");
+    store.save_media(&old, &b"old"[..]).unwrap();
+    let mut video = sample("102", "other-author");
+    video.target = User {
+        id: "other",
+        screen_name: "Other",
+        display_name: None,
+    };
+    video.author.display_name = None;
+    video.text = None;
+    video.published_at = Some("2025-11-05T12:30:00Z");
+    video.media_type = "video";
+    video.mime_type = "video/mp4";
+    video.original_filename = "clip.mp4";
+    store.save_media(&video, &b"video"[..]).unwrap();
+    let mut gif = sample("103", "author");
+    gif.published_at = None;
+    gif.media_type = "gif";
+    store.save_media(&gif, &b"gif"[..]).unwrap();
+
+    let mut filter = MediaQuery {
+        page_size: 2,
+        ..Default::default()
+    };
+    let newest = store.query_media_items(&filter).unwrap();
+    assert_eq!((newest.total, newest.page, newest.page_size), (5, 1, 2));
+    let video = &newest.items[0];
+    assert_eq!(
+        (video.tweet_id.as_str(), video.target_screen_name.as_str()),
+        ("102", "Other")
+    );
+    assert_eq!(
+        (
+            video.author_screen_name.as_str(),
+            video.author_display_name.as_str()
+        ),
+        ("author", "author")
+    );
+    assert_eq!(
+        (
+            video.media_type.as_str(),
+            video.mime_type.as_str(),
+            video.byte_length
+        ),
+        ("video", "video/mp4", 5)
+    );
+    assert!(video.tweet_text.is_empty());
+    assert_eq!(newest.items[1].original_filename, "second.jpg");
+    filter.page = 2;
+    let next = store.query_media_items(&filter).unwrap();
+    assert_eq!(next.items[0].original_filename, "100%_photo.jpg");
+    assert_eq!(next.items[1].tweet_id, "100");
+    filter.page = 1;
+    filter.sort = Some("oldest".into());
+    let oldest = store.query_media_items(&filter).unwrap();
+    assert_eq!(oldest.items[0].tweet_id, "103");
+    assert_eq!(oldest.items[1].tweet_id, "100");
+
+    filter.account = Some("@TARGET".into());
+    filter.media_type = Some("image".into());
+    filter.date_start = Some("2025-11-05".into());
+    filter.date_end = Some("2025-11-05".into());
+    filter.page_size = 300;
+    for query in ["关键词", "101", "photo.jpg"] {
+        filter.query = Some(query.into());
+        let found = store.query_media_items(&filter).unwrap();
+        assert_eq!(
+            (found.total, found.page_size),
+            (if query == "photo.jpg" { 1 } else { 2 }, 200)
+        );
+        let media = &found.items[0];
+        assert_eq!(media.entity_id, first.entity_id);
+        assert_eq!(media.author_display_name, "示例作者");
+        assert_eq!(
+            media.published_at.as_deref(),
+            Some("Wed Nov 05 12:30:00 +0000 2025")
+        );
+        assert!(media.relative_path.starts_with("media/"));
+    }
+    filter.query = Some("%_".into());
+    assert_eq!(store.query_media_items(&filter).unwrap().total, 1);
+    filter.date_end = Some("2025-11-05T12:29:59Z".into());
+    assert_eq!(store.query_media_items(&filter).unwrap().total, 0);
+}
+
+#[test]
+fn media_file_lookup_returns_only_indexed_files_inside_media() {
+    let dir = isolated_directory();
+    let mut store = Store::open(dir.path()).unwrap();
+    let entity = store
+        .save_media(&sample("101", "author"), &b"test bytes"[..])
+        .unwrap()
+        .entity_id;
+    let (path, mime, length) = store.media_file_for_entity(entity).unwrap().unwrap();
+    assert!(path.is_absolute() && path.starts_with(store.root().join("media")));
+    assert_eq!(mime, "image/jpeg");
+    assert_eq!(length, 10);
+    assert_eq!(fs::read(&path).unwrap(), b"test bytes");
+    assert!(store.media_file_for_entity(i64::MAX).unwrap().is_none());
+    fs::remove_file(path).unwrap();
+    assert!(store.media_file_for_entity(entity).unwrap().is_none());
+    store
+        .connection
+        .execute(
+            "UPDATE media_entities SET relative_path='media/invalid:stream' WHERE entity_id=?1",
+            [entity],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.media_file_for_entity(entity),
+        Err(StorageError::Invalid(_))
+    ));
+}
+
+#[test]
+fn ui_preferences_persist_and_v6_reads_return_empty_results() {
+    let dir = isolated_directory();
+    drop(migration_fixture(dir.path(), 6));
+    let old = Store::open_readonly(dir.path()).unwrap();
+    let history = old
+        .query_run_history(Some("kept"), Some("archive"), 0, 300)
+        .unwrap();
+    assert_eq!(
+        (history.total, history.page, history.page_size),
+        (0, 1, 200)
+    );
+    assert!(history.items.is_empty());
+    assert!(old.get_ui_preferences().unwrap().is_empty());
+    drop(old);
+    let store = Store::open(dir.path()).unwrap();
+    assert!(store.get_ui_preferences().unwrap().is_empty());
+    store.set_ui_preference("theme", "light").unwrap();
+    store.set_ui_preference("size", "大").unwrap();
+    store.set_ui_preference("theme", "dark").unwrap();
+    assert!(store.set_ui_preference("", "invalid").is_err());
+    drop(store);
+    let values = Store::open_readonly(dir.path())
+        .unwrap()
+        .get_ui_preferences()
+        .unwrap();
+    assert_eq!(
+        values.into_iter().collect::<Vec<_>>(),
+        [
+            ("size".into(), "大".into()),
+            ("theme".into(), "dark".into())
+        ]
+    );
 }

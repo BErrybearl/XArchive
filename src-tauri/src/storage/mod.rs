@@ -2,10 +2,12 @@ mod accounts;
 mod deletion;
 mod directory_lock;
 pub(crate) mod layout;
+mod queries;
 pub use accounts::*;
 pub use deletion::*;
 pub(crate) use directory_lock::DirectoryLock;
 pub use layout::{Layout, LayoutProgress};
+pub use queries::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +22,7 @@ use tempfile::NamedTempFile;
 
 const DATABASE: &str = "archive.sqlite3";
 const APPLICATION_ID: i64 = 1_480_675_907;
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const BUFFER_SIZE: usize = 64 * 1024;
 
 #[derive(Debug)]
@@ -331,6 +333,7 @@ impl Store {
                 (3, include_str!("workspace-schema.sql")),
                 (4, include_str!("../export/schema.sql")),
                 (5, include_str!("layout-schema.sql")),
+                (6, include_str!("v7-schema.sql")),
             ] {
                 if original_version <= version {
                     let body = schema
@@ -341,7 +344,9 @@ impl Store {
                     transaction.execute_batch(body)?;
                 }
             }
-            layout::migrate_sequences(&transaction)?;
+            if original_version < 6 {
+                layout::migrate_sequences(&transaction)?;
+            }
             transaction.commit()?;
         }
         let mut store = Self {
