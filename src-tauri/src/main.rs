@@ -23,7 +23,6 @@ fn startup_error(error: &str) {
             .chain([0])
             .collect();
         let title: Vec<u16> = "XArchive".encode_utf16().chain([0]).collect();
-        // No Tauri runtime or WebView is needed to explain an early startup failure.
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),

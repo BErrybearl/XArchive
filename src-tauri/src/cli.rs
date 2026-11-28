@@ -1,5 +1,5 @@
-//! Headless entry point. Nothing here constructs a Tauri runtime or WebView.
-use crate::{legacy, storage};
+//! 命令行入口。
+use crate::{legacy, server, storage};
 use serde::Serialize;
 use std::{
     ffi::OsString,
@@ -10,11 +10,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const HELP: &str = "XArchive 命令行（不打开窗口）\n\
+const HELP: &str = "XArchive 命令行\n\
+  XArchive.exe serve [--port <端口>] [--no-open] [--data <数据目录>]\n\
   XArchive.exe import-legacy --source <旧库.db> [--data <数据目录>]\n\
   XArchive.exe verify [--data <数据目录>]\n\
   XArchive.exe --help\n\
-数据目录缺省为 EXE 旁 data/；界面改选过位置时请显式指定 --data。\n\
+serve 缺省使用已配置的数据目录；导入和校验缺省使用 EXE 旁 data/。\n\
 导入自动初始化（默认结构 C），复用界面的备份、导入与核对实现。\n\
 校验只报告缺失、变化、孤立及临时文件，不修复。\n\
 报告保存到数据目录 reports/；同一目录的界面须先关闭。\n\
@@ -23,6 +24,7 @@ const HELP: &str = "XArchive 命令行（不打开窗口）\n\
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Help,
+    Serve(server::Options),
     Import {
         source: PathBuf,
         data: Option<PathBuf>,
@@ -38,6 +40,10 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Command>, String> {
     }
     if arguments.len() == 1 && matches!(arguments[0].to_str(), Some("--help" | "-h")) {
         return Ok(Some(Command::Help));
+    }
+    if arguments[0] == "serve" {
+        return parse_serve(arguments.into_iter().skip(1))
+            .map(|options| Some(Command::Serve(options)));
     }
     let importing = match arguments[0].to_str() {
         Some("import-legacy") => true,
@@ -72,7 +78,32 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Command>, String> {
     }))
 }
 
-/// None preserves normal GUI startup; every argument, including invalid ones, stays headless.
+fn parse_serve(mut args: impl Iterator<Item = OsString>) -> Result<server::Options, String> {
+    let mut options = server::Options::default();
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--no-open") if !options.no_open => options.no_open = true,
+            Some("--port") if options.port.is_none() => {
+                let port = args
+                    .next()
+                    .and_then(|value| value.to_str()?.parse::<u16>().ok())
+                    .filter(|value| *value != 0)
+                    .ok_or("请指定 1–65535 范围内的端口")?;
+                options.port = Some(port);
+            }
+            Some("--data") if options.data.is_none() => {
+                let path = args
+                    .next()
+                    .filter(|value| !value.is_empty() && !value.to_string_lossy().starts_with("--"))
+                    .ok_or("参数缺少路径值")?;
+                options.data = Some(PathBuf::from(path));
+            }
+            _ => return Err("参数重复或不受支持；使用 --help 查看用法".into()),
+        }
+    }
+    Ok(options)
+}
+
 pub fn run_if_requested() -> Option<u8> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if arguments.is_empty() {
@@ -151,6 +182,14 @@ fn execute(
             notify(HELP);
             return Ok(0);
         }
+        Command::Serve(options) => {
+            return server::serve(server::Options {
+                port: options.port,
+                no_open: options.no_open,
+                data: options.data.clone(),
+            })
+            .map(|()| 0);
+        }
     };
     let root = data_root(data, executable)?;
     if matches!(command, Command::Verify { .. }) && !root.is_dir() {
@@ -227,7 +266,7 @@ fn execute(
             ));
             Ok(if passed { 0 } else { 2 })
         }
-        Command::Help => unreachable!(),
+        Command::Help | Command::Serve(_) => unreachable!(),
     }
 }
 
