@@ -125,7 +125,7 @@ impl Store {
             });
         }
         if matches!(scope, DeleteScope::All | DeleteScope::TextTweets) {
-            let mut q=self.connection.prepare("SELECT a.tweet_id,t.author_user_id FROM archive_tweets a JOIN tweets t USING(tweet_id) WHERE a.target_user_id=?1 AND (?2 OR (NOT EXISTS(SELECT 1 FROM media_sources s WHERE s.tweet_id=a.tweet_id) AND NOT EXISTS(SELECT 1 FROM archive_retries r WHERE r.tweet_id=a.tweet_id)))")?;
+            let mut q=self.connection.prepare("SELECT a.tweet_id,t.author_user_id FROM archive_tweets a JOIN tweets t USING(tweet_id) WHERE a.target_user_id=?1 AND (?2 OR (NOT EXISTS(SELECT 1 FROM media_sources s WHERE s.target_user_id=a.target_user_id AND s.tweet_id=a.tweet_id) AND NOT EXISTS(SELECT 1 FROM archive_retries r WHERE r.target_user_id=a.target_user_id AND r.tweet_id=a.tweet_id)))")?;
             for row in q.query_map(params![id, scope == DeleteScope::All], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })? {

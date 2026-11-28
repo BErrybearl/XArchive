@@ -959,7 +959,7 @@ fn schema_v4_migration_backs_up_and_rolls_back_failed_step() {
         s.connection()
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        6
+        7
     );
     assert_eq!(
         s.connection()

@@ -1053,7 +1053,7 @@ fn v1_migration_preserves_data_and_takes_readable_backup_before_change() {
             .connection()
             .pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
             .unwrap(),
-        6
+        7
     );
     let backups: Vec<_> = std::fs::read_dir(dir.path().join("temporary"))
         .unwrap()
