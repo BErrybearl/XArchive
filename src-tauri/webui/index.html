@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="system">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>XArchive</title>
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-brand" viewBox="0 0 24 24"><path d="M4 7l8-4 8 4-8 4-8-4Zm0 5 8 4 8-4M4 17l8 4 8-4"/></symbol>
+    <symbol id="i-overview" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.2"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.2"/></symbol>
+    <symbol id="i-queue" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.1M4 12h.1M4 18h.1"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="2.5"/><circle cx="9" cy="9" r="1.5"/><path d="m4 17 4-4 3 3 5-5 4 4"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-4L4 8m0-5v5h5m-5 6a8 8 0 0 0 14 4l2-2m0 5v-5h-5"/></symbol>
+    <symbol id="i-drive" viewBox="0 0 24 24"><rect x="3.5" y="12" width="17" height="7.5" rx="2"/><path d="M4 13 7 5h10l3 8M8 16h.1M12 16h4"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2"/></symbol>
+    <symbol id="i-network" viewBox="0 0 24 24"><path d="M3 8a14 14 0 0 1 18 0M6 11.5a9 9 0 0 1 12 0m-9 3.5a4.5 4.5 0 0 1 6 0m-3 3.5h.1"/></symbol>
+    <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3.5v11m-4-4 4 4 4-4M4 14v4.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V14"/></symbol>
+    <symbol id="i-theme" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18V3Z"/><path d="M12 3a9 9 0 0 1 0 18"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5m0-8h.1"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9m5-6a8 8 0 1 1-10 0"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-prev" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="m10 6 6 6-6 6"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 4 13 8-13 8V4Z"/></symbol>
+    <symbol id="i-text" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></symbol>
+  </svg>
+  <a class="skip" href="#workspace">跳到工作区</a>
+  <header class="topbar">
+    <a class="brand" id="brand" href="/" aria-label="XArchive 概览">
+      <span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-brand"></use></svg></span>
+      <strong>XArchive</strong><span class="version" id="version" hidden></span>
+    </a>
+    <div class="header-status" id="header-status" aria-label="服务状态"></div>
+    <div class="header-actions">
+      <label class="theme-control" title="切换主题">
+        <svg class="icon" aria-hidden="true"><use href="#i-theme"></use></svg>
+        <select id="theme" aria-label="界面主题" disabled>
+          <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
+        </select>
+      </label>
+      <button id="about" class="icon-button" type="button" title="关于 XArchive" aria-label="关于 XArchive"><svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg></button>
+      <button id="shutdown" class="shutdown" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-power"></use></svg><span>停止服务</span></button>
+    </div>
+  </header>
+  <div class="shell">
+    <aside class="sidebar" aria-label="归档库导航">
+      <form id="account-form" class="account-search" aria-label="搜索或添加账号">
+        <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+        <input id="account-search" type="search" placeholder="搜索或添加账号" aria-label="搜索或添加账号" autocomplete="off" spellcheck="false" maxlength="80" disabled>
+        <kbd title="回车检索或添加">↵</kbd>
+      </form>
+      <nav id="nav" class="navigation" aria-label="全局视图"></nav>
+      <button id="enqueue-all" class="quick-action" type="button" disabled>
+        <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>一键全库增量
+      </button>
+      <section class="account-section" aria-labelledby="account-label">
+        <div class="account-section-heading"><h2 id="account-label">账号</h2><span id="account-count"></span></div>
+        <div id="account-list" class="account-list"></div>
+      </section>
+    </aside>
+    <main id="workspace" tabindex="-1" aria-label="工作区">
+      <div id="view" class="view"><div class="empty" role="status">正在连接本机服务…</div></div>
+    </main>
+  </div>
+  <div id="notifications" class="notifications" aria-live="polite" aria-atomic="false"></div>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-heading">
+      <h2 id="dialog-title"></h2>
+      <button id="close-dialog" class="icon-button" type="button" aria-label="关闭弹窗"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <div id="dialog-body" class="dialog-body"></div>
+  </dialog>
+  <noscript><p class="empty">请启用 JavaScript 以使用 XArchive。</p></noscript>
+</body>
+</html>
