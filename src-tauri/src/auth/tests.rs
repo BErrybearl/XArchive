@@ -144,23 +144,6 @@ fn automatic_login_requests_explain_manual_login_without_changing_state() {
 }
 
 #[test]
-fn login_window_configuration_is_main_only() {
-    use serde_json::{Value, json};
-
-    let capabilities: Value =
-        serde_json::from_str(include_str!("../../capabilities/default.json")).unwrap();
-    assert_eq!(capabilities["windows"], json!(["main"]));
-    assert!(capabilities.get("remote").is_none());
-    assert_eq!(
-        capabilities["permissions"],
-        json!(["core:event:allow-listen", "core:event:allow-unlisten"])
-    );
-    let config: Value = serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
-    assert_eq!(config["app"]["windows"].as_array().unwrap().len(), 1);
-    assert_eq!(config["app"]["windows"][0]["label"], "main");
-}
-
-#[test]
 fn manual_credentials_validate_before_verification_and_do_not_echo() {
     let directory = fixture();
     let mut manager = LoginManager::default();

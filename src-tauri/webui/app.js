@@ -483,9 +483,9 @@ function syncChrome() {
     const name = row.screen_name;
     const label = { active: '运行中', warn: '排队中', bad: '待重试' }[tone];
     const item = button('', () => navigate('account', name, 'archive', { focus: true }), { cls: 'account-button' });
-    item.replaceChildren(el('span', 'avatar', String(row.display_name || name).slice(0, 2).toUpperCase()),
+    item.replaceChildren(...[el('span', 'avatar', String(row.display_name || name).slice(0, 2).toUpperCase()),
       el('span', 'account-label', el('strong', '', '@' + name), el('small', '', number(row.media) + ' 项媒体')),
-      tone ? el('span', 'dot ' + tone) : null);
+      tone ? el('span', 'dot ' + tone) : null].filter(Boolean));
     item.title = [row.display_name, '@' + name, label].filter(Boolean).join(' · ');
     item.setAttribute('aria-label', '@' + name + ' · ' + number(row.media) + ' 项媒体' + (label ? ' · ' + label : ''));
     if (sameAccount(name, state.account)) item.setAttribute('aria-current', 'page');
@@ -1085,7 +1085,7 @@ async function archiveCommand(account, mode, enqueue = false) {
   } else {
     const value = settingsRecord(account).value;
     const settings = { ...value, target: value.target || account };
-    writeJob('archive', await post('/api/archive/start', { settings, mode }));
+    writeJob('archive', await post('/api/archive/start', { ...settings, mode }));
   }
 }
 
@@ -1437,7 +1437,8 @@ function exportPanel(account = '') {
     if (!state.exportDirectory) throw new Error('请先选择输出目录');
     if (!Object.values(form.media_types).some(Boolean)) throw new Error('至少选择一种导出类型');
     dateRange(form.date_start, form.date_end);
-    writeJob('export', await post('/api/export/start', { account: account || null, mode: form.mode,
+    const targetId = account ? (state.accounts.find(row => sameAccount(row.screen_name, account))?.user_id || account) : null;
+    writeJob('export', await post('/api/export/start', { account: targetId, mode: form.mode,
       media_types: form.media_types, date_start: form.date_start || null, date_end: form.date_end || null,
       output_directory: state.exportDirectory }));
   }, { cls: 'primary', symbol: 'export' }, feedback));
@@ -1507,8 +1508,9 @@ function pathDialog(title, initial, placeholder, submitLabel, submit) {
 async function changeStorage(path) {
   await settleWrites();
   const response = await post('/api/storage/choose', path ? { path } : {});
-  if (!response.status) return;
-  acceptStorage(response.status);
+  const chosen = response?.status ?? response;
+  if (!chosen) return;
+  acceptStorage(chosen);
   state.settings.clear();
   state.accounts = [];
   state.gallery.account = '';
@@ -1539,8 +1541,9 @@ async function refreshConnection() {
   const [login, network] = await Promise.allSettled([api('/api/login'), api('/api/network/route')]);
   if (login.status === 'fulfilled') state.login = login.value;
   else notify(errorText(login.reason), true);
-  if (network.status === 'fulfilled') state.network = network.value;
-  else notify(errorText(network.reason), true);
+  if (network.status === 'fulfilled') {
+    state.network = typeof network.value === 'string' ? { route: network.value } : network.value;
+  } else notify(errorText(network.reason), true);
   syncChrome();
   updateOverview();
 }

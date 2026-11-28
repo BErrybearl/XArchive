@@ -338,7 +338,10 @@ pub(super) fn dispatch(
             let (page, page_size) = query.page(48)?;
             let filter = storage::MediaQuery {
                 account: query.get("account").map(str::to_owned),
-                media_type: query.get("media_type").map(str::to_owned),
+                media_type: query
+                    .get("media_type")
+                    .filter(|value| !value.eq_ignore_ascii_case("all"))
+                    .map(str::to_owned),
                 query: query.get("q").map(str::to_owned),
                 date_start: query.get("date_start").map(str::to_owned),
                 date_end: query.get("date_end").map(str::to_owned),
@@ -409,11 +412,11 @@ pub(super) fn dispatch(
             ok()
         }
         (Method::Get, "/api/export/directory") => {
-            json(&export::commands::get_export_directory(state)?)
+            json(&object!({ "directory": export::commands::get_export_directory(state)? }))
         }
-        (Method::Post, "/api/export/choose-directory") => json(
-            &export::commands::choose_export_directory(state, body::<PathInput>(request)?.path)?,
-        ),
+        (Method::Post, "/api/export/choose-directory") => json(&object!({
+            "directory": export::commands::choose_export_directory(state, body::<PathInput>(request)?.path)?,
+        })),
         (Method::Post, "/api/export/open-directory") => {
             #[derive(Deserialize)]
             struct Input {
@@ -634,11 +637,17 @@ fn save_preference(state: &AppState, input: PreferenceInput) -> ApiResult<Respon
             .or_else(|| input.value.as_str()?.parse().ok())
             .filter(|value| (1..=200).contains(value))
             .map(|value| value.to_string()),
-        "selected_account" => input
-            .value
-            .as_str()
-            .filter(|v| v.is_empty() || platform::parser::target_name(v).is_ok())
-            .map(str::to_owned),
+        "selected_account" => {
+            if input.value.is_null() {
+                Some(String::new())
+            } else {
+                input
+                    .value
+                    .as_str()
+                    .filter(|v| v.is_empty() || platform::parser::target_name(v).is_ok())
+                    .map(str::to_owned)
+            }
+        }
         _ => None,
     }
     .ok_or_else(|| ApiError::bad("界面设置的名称或取值无效"))?;

@@ -2,8 +2,9 @@ use super::{Response, bytes, security};
 use std::{env, fs, path::Path};
 use tiny_http::{Method, Request};
 
-const FALLBACK: &str = "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">\
-<title>XArchive</title><h1>XArchive 本地服务已启动</h1><p>当前构建未包含 WebUI 资源。</p></html>";
+const EMBEDDED_HTML: &str = include_str!("../../webui/index.html");
+const EMBEDDED_CSS: &str = include_str!("../../webui/app.css");
+const EMBEDDED_JS: &str = include_str!("../../webui/app.js");
 
 pub(super) fn serve(
     request: &Request,
@@ -34,22 +35,26 @@ pub(super) fn serve(
                 )),
         );
     }
-    let (name, mime) = match path {
-        "/" | "/index.html" => ("index.html", "text/html; charset=utf-8"),
-        "/app.css" => ("app.css", "text/css; charset=utf-8"),
-        "/app.js" => ("app.js", "text/javascript; charset=utf-8"),
+    let (name, mime, embedded) = match path {
+        "/" | "/index.html" => ("index.html", "text/html; charset=utf-8", EMBEDDED_HTML),
+        "/app.css" => ("app.css", "text/css; charset=utf-8", EMBEDDED_CSS),
+        "/app.js" => ("app.js", "text/javascript; charset=utf-8", EMBEDDED_JS),
         _ => return None,
     };
-    let adjacent = env::current_exe()
+    let body = if cfg!(debug_assertions) {
+        let adjacent = env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("webui").join(name)));
+        fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("webui")
+                .join(name),
+        )
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("webui").join(name)));
-    let body = fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("webui")
-            .join(name),
-    )
-    .ok()
-    .or_else(|| adjacent.and_then(|path| fs::read(path).ok()))
-    .or_else(|| (name == "index.html").then(|| FALLBACK.as_bytes().to_vec()))?;
+        .or_else(|| adjacent.and_then(|path| fs::read(path).ok()))
+        .unwrap_or_else(|| embedded.as_bytes().to_vec())
+    } else {
+        embedded.as_bytes().to_vec()
+    };
     Some(bytes(200, mime, body))
 }

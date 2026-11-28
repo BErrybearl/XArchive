@@ -1,7 +1,7 @@
 [package]
 name = "xarchive"
-version = "0.2.1"
-description = "A portable desktop tool for manually archiving X media"
+version = "0.3.0"
+description = "A portable local WebUI tool for manually archiving X media"
 authors = ["BErrybearl"]
 license = "MIT"
 publish = false
@@ -29,7 +29,6 @@ serde_json = "1.0"
 sha2 = "0.11.0"
 tempfile = "3.27.0"
 tiny_http = "0.12"
-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 url = "2.5.8"
 zeroize = "1.8"
 
@@ -37,8 +36,7 @@ zeroize = "1.8"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
-opt-level = "s"
-lto = true
+opt-level = 2
+lto = "thin"
 codegen-units = 1
 panic = "abort"
-strip = true

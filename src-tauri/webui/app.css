@@ -94,9 +94,9 @@ input:not([type="checkbox"]), textarea {
 }
 input[type="checkbox"] { width: 1rem; height: 1rem; accent-color: var(--accent); margin: 0; }
 select {
-  appearance: none; cursor: pointer; max-width: 100%; padding-right: 1.8rem;
-  background-image: linear-gradient(45deg, transparent 48%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 52%);
-  background-position: right 12px center, right 8px center; background-size: 4px 4px; background-repeat: no-repeat;
+  -webkit-appearance: none; appearance: none; cursor: pointer; max-width: 100%; padding-right: 1.85rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%2378716c' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-position: right .65rem center; background-size: 12px 12px; background-repeat: no-repeat;
 }
 fieldset { min-width: 0; margin: 0; border: 0; padding: 0; }
 legend { margin-bottom: .35rem; }
@@ -156,8 +156,9 @@ details[open] > summary { margin-bottom: .7rem; }
 }
 .account-search { display: flex; align-items: center; position: relative; color: var(--muted); }
 .account-search .icon { position: absolute; left: .6rem; pointer-events: none; }
-.account-search input { padding-left: 2rem; padding-right: 1.95rem; background: var(--surface); }
-kbd { position: absolute; right: .45rem; pointer-events: none; border-radius: 4px; border: 1px solid var(--line); padding: 0 .23rem; font-size: .78rem; background: var(--subtle); }
+.account-search input { padding-left: 2rem; padding-right: 1.7rem; background: var(--surface); }
+kbd { display: inline-block; border-radius: 4px; border: 1px solid var(--line); padding: 0 .28rem; font-size: .78rem; background: var(--subtle); font-family: ui-monospace, Consolas, monospace; }
+.account-search kbd { position: absolute; right: .45rem; pointer-events: none; padding: 0 .23rem; }
 .navigation { display: grid; gap: .22rem; }
 .nav-button, .account-button { display: flex; justify-content: flex-start; text-align: left; width: 100%; border-color: transparent; background: transparent; gap: .6rem; }
 .nav-button { min-height: 2.55rem; color: var(--soft); }

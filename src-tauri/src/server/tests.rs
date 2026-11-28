@@ -456,7 +456,7 @@ fn manual_archive_export_layout_and_legacy_import_record_history() {
     fs::create_dir(&output).unwrap();
     assert_eq!(
         f.post("/api/export/choose-directory", &json!({"path": output})),
-        json!(canonical_root(&output).unwrap())
+        json!({"directory": canonical_root(&output).unwrap()})
     );
     assert_eq!(
         f.post(
