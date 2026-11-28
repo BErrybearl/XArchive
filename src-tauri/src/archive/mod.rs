@@ -1,6 +1,7 @@
 //! One-account archive engine. The Tauri coordinator owns the shared storage lock.
 mod download;
 mod options;
+pub mod queue;
 mod state;
 mod transfer;
 use crate::{
@@ -17,6 +18,7 @@ use download::{HttpMedia, MediaTransport};
 pub use options::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+pub use state::failure_page;
 use state::*;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -67,6 +69,10 @@ pub struct Options {
 }
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Progress {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub log_seq: u64,
     pub running: bool,
     pub stage: String,
     pub target: Option<Account>,
@@ -127,10 +133,12 @@ fn push(p: &mut Progress, force: bool, notify: &mut impl FnMut(Progress)) {
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
     {
         p.last_push = Some(Instant::now());
+        p.revision += 1;
         notify(p.clone());
     }
 }
 fn append_log(p: &mut Progress, message: impl Into<String>) {
+    p.log_seq += 1;
     let now = platform::client::now();
     p.logs.push(format!(
         "{:02}:{:02}:{:02} {}",
@@ -269,7 +277,7 @@ fn run_with(
         }),
         ..Progress::default()
     };
-    notify(p.clone());
+    push(&mut p, true, &mut notify);
     let result = (|| -> Result<()> {
         options.validate().map_err(|_| PlatformError::local())?;
         parser::target_name(&options.target)?;
@@ -291,8 +299,7 @@ fn run_with(
         }
         if network.params.public_bearer.is_empty() {
             let found = network.requests.discover(Some(&network.login), true)?;
-            network.params.query_ids.extend(found.ids);
-            network.params.public_bearer = found.bearer.ok_or_else(PlatformError::interface)?;
+            found.apply(&mut network.params);
         }
         if stopped(cancel) {
             p.outcome = "stopped".into();
@@ -344,7 +351,7 @@ fn run_with(
     })();
     p.rate_limits = session.limits.clone();
     finish(&mut p, result, cancel);
-    notify(p.clone());
+    push(&mut p, true, &mut notify);
     p
 }
 fn finish(p: &mut Progress, result: Result<()>, cancel: &AtomicBool) {
@@ -395,9 +402,18 @@ fn refresh_failures(
     options: &Options,
     p: &mut Progress,
 ) -> Result<()> {
-    p.failures = failures(store, &target.user_id, options)?;
-    p.pending = p.failures.iter().filter(|f| !f.terminal).count() as u64;
-    p.failed = p.failures.iter().filter(|f| f.terminal).count() as u64;
+    refresh_failure_counts(store, target, options, p)?;
+    p.failures = failure_page(store, &target.user_id, options, 50, 0)?;
+    Ok(())
+}
+
+fn refresh_failure_counts(
+    store: &Store,
+    target: &Account,
+    options: &Options,
+    p: &mut Progress,
+) -> Result<()> {
+    (p.pending, p.failed) = count_scoped_failures(store, &target.user_id, options)?;
     Ok(())
 }
 
@@ -417,6 +433,7 @@ fn execute(
     } else {
         store.connection().execute("UPDATE archive_retries SET status='failed' WHERE target_user_id=?1 AND status='pending' AND attempts>=?2",rusqlite::params![target.user_id,options.preferences.retry_limit]).map_err(|_|PlatformError::local())?;
     }
+    refresh_failures(store, target, options, p)?;
     let result = execute_inner(store, target, options, cancel, backend, p, notify);
     // Always report the durable retry state, including on an API error or user stop.
     let failures = refresh_failures(store, target, options, p);
@@ -466,7 +483,7 @@ fn execute_inner(
     }
     transfer::download_batch(store, target, staged, options, cancel, backend, p, notify)?;
     if options.mode == Mode::Retry {
-        refresh_failures(store, target, options, p)?;
+        refresh_failure_counts(store, target, options, p)?;
         p.outcome = if p.pending + p.failed == 0 {
             "retried"
         } else {
@@ -727,7 +744,7 @@ fn execute_inner(
         all_exhausted &= cp.exhausted;
         completed_modes.push((mode, cp));
     }
-    refresh_failures(store, target, options, p)?;
+    refresh_failure_counts(store, target, options, p)?;
     p.exhausted = all_exhausted;
     p.date_ended = date_ended;
     if p.pending > 0 {
@@ -786,7 +803,7 @@ fn run_retries(
         started_at: platform::client::now(),
         ..Default::default()
     };
-    notify(p.clone());
+    push(&mut p, true, &mut notify);
     let result = (|| {
         let mut store = Store::open(root).map_err(|_| PlatformError::local())?;
         let name = parser::target_name(&options.target)?;
@@ -815,7 +832,7 @@ fn run_retries(
         )
     })();
     finish(&mut p, result, cancel);
-    notify(p.clone());
+    push(&mut p, true, &mut notify);
     p
 }
 

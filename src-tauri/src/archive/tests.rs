@@ -630,6 +630,85 @@ fn out_of_scope_retries_do_not_block_completion() {
 }
 
 #[test]
+fn failure_totals_stay_exact_with_paginated_progress_summaries() {
+    let dir = directory();
+    let mut store = Store::open(dir.path()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut session = Session::default();
+    let mut opts = options(Mode::Full);
+    opts.preferences.retry_limit = 1;
+    let mut backend = network(
+        &mut session,
+        vec![page((100..155).map(|id| tweet(id, 10)).collect(), None)],
+        Media {
+            failures: 55,
+            ..Default::default()
+        },
+    );
+    let p = task(&mut store, &opts, &cancel, &mut backend);
+    assert_eq!((p.pending, p.failed), (0, 55));
+    assert_eq!(p.failures.len(), 50);
+    assert_eq!(p.failures[49].tweet_id, "149");
+    let next = failure_page(&store, "1", &opts, 50, 50).unwrap();
+    assert_eq!(next.len(), 5);
+    assert_eq!(next[0].tweet_id, "150");
+
+    store.connection().execute_batch(
+        "UPDATE archive_retries SET payload=json_set(payload,'$.tweet.retweet',1) WHERE tweet_id='100';
+         UPDATE archive_retries SET payload=json_set(payload,'$.tweet.timestamp',NULL) WHERE tweet_id='101';",
+    ).unwrap();
+    let mut scoped = opts.clone();
+    scoped.preferences.include_retweets = false;
+    scoped.preferences.date_start = Some("2026-10-10".into());
+    scoped.preferences.date_end = scoped.preferences.date_start.clone();
+    assert_eq!(
+        count_scoped_failures(&store, "1", &scoped).unwrap(),
+        (0, 53)
+    );
+    let next = failure_page(&store, "1", &scoped, 50, 50).unwrap();
+    assert_eq!(next.len(), 3);
+    assert_eq!(next[0].tweet_id, "152");
+
+    store
+        .connection()
+        .execute(
+            "UPDATE archive_retries SET payload='invalid' WHERE tweet_id='100'",
+            [],
+        )
+        .unwrap();
+    let mut backend = network(
+        &mut session,
+        vec![page(vec![tweet(200, 11)], None)],
+        Media::default(),
+    );
+    let p = task(&mut store, &opts, &cancel, &mut backend);
+    assert_eq!(p.outcome, "completed");
+    assert_eq!((p.pending, p.failed), (0, 55));
+    assert_eq!(p.failures.len(), 50);
+}
+
+#[test]
+fn published_revisions_and_log_sequences_track_distinct_updates() {
+    let mut p = Progress::default();
+    let mut snapshots = Vec::new();
+    let mut notify = |p| snapshots.push(p);
+    push(&mut p, true, &mut notify);
+    p.last_push = Some(Instant::now() + Duration::from_secs(1));
+    for i in 0..205 {
+        media_log(&mut p, format!("下载 {i}"), false, &mut notify);
+    }
+    push(&mut p, true, &mut notify);
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!((snapshots[0].revision, snapshots[0].log_seq), (1, 0));
+    assert_eq!((snapshots[1].revision, snapshots[1].log_seq), (2, 205));
+    assert_eq!(snapshots[1].logs.len(), 200);
+    assert!(snapshots[1].logs[0].ends_with("下载 5"));
+    let progress_json = serde_json::to_value(&snapshots[1]).unwrap();
+    assert_eq!(progress_json["revision"], 2);
+    assert_eq!(progress_json["log_seq"], 205);
+}
+
+#[test]
 fn missing_or_truncated_media_is_redownloaded_without_losing_other_sources() {
     for missing in [true, false] {
         let dir = directory();

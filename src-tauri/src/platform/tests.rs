@@ -406,6 +406,103 @@ fn discovery_supports_both_orders_and_restricts_script_origins() {
 }
 
 #[test]
+fn refresh_merges_operation_switches_and_preserves_values_for_names_only() {
+    let dir = directory();
+    let mut original = configured();
+    original
+        .features
+        .get_mut("UserByScreenName")
+        .unwrap()
+        .insert("kept_flag".into(), true);
+    let mut discovered = params::Discovery::default();
+    discovered.scan(
+        r#"
+        a={queryId:"synthetic_viewer",operationName:"Viewer"};
+        b={"operationName":"UserByScreenName","queryId":"synthetic_user","metadata":{
+            "fieldToggles":["new_toggle"],"featureSwitches":["kept_flag",'new_flag']}};
+        c={queryId:"synthetic_media",operationName:"UserMedia",operationType:"query",metadata:{
+            featureSwitches:{rweb_cashtags_enabled:false,"new_media_flag":true},
+            fieldToggles:{withDetails:true}}};
+        d={queryId:"synthetic_tweets",operationName:"UserTweets",featureSwitches:{timeline_flag:false}};
+        e={queryId:"unselected_media",operationName:"UserMedia",featureSwitches:{wrong_flag:true}};
+        "#,
+    );
+    assert!(discovered.features["UserMedia"]["new_media_flag"]);
+    assert!(discovered.field_toggles["UserMedia"]["withDetails"]);
+    assert!(!discovered.features.contains_key("Viewer"));
+
+    let updated = params::commit_refresh(dir.path(), &original, Ok(discovered)).unwrap();
+    assert_eq!(updated.features["Viewer"], original.features["Viewer"]);
+    let media = &updated.features["UserMedia"];
+    assert!(!media["rweb_cashtags_enabled"]);
+    assert!(media["new_media_flag"]);
+    assert!(!media.contains_key("wrong_flag"));
+    assert_eq!(
+        media["articles_preview_enabled"],
+        original.features["UserMedia"]["articles_preview_enabled"]
+    );
+    assert!(updated.features["UserByScreenName"]["kept_flag"]);
+    assert!(!updated.features["UserByScreenName"]["new_flag"]);
+    assert!(!updated.features["UserTweets"]["timeline_flag"]);
+    assert!(updated.field_toggles["UserMedia"]["withDetails"]);
+    assert!(!updated.field_toggles["UserByScreenName"]["new_toggle"]);
+    assert!(!updated.field_toggles["UserByScreenName"]["withAuxiliaryUserLabels"]);
+    let (reloaded, _) = params::load(dir.path());
+    assert_eq!(reloaded.features, updated.features);
+    assert_eq!(reloaded.field_toggles, updated.field_toggles);
+}
+
+#[test]
+fn manual_overrides_merge_partially_and_invalid_patches_leave_file_intact() {
+    let dir = directory();
+    let path = dir.path().join("platform.json");
+    let original = params::defaults();
+    let updated = params::save_override(
+        dir.path(),
+        r#"{"features":{"UserMedia":{"rweb_cashtags_enabled":false,"custom_flag":true}}}"#,
+    )
+    .unwrap();
+    assert_eq!(updated.query_ids, original.query_ids);
+    assert!(!updated.features["UserMedia"]["rweb_cashtags_enabled"]);
+    assert!(updated.features["UserMedia"]["custom_flag"]);
+    assert_eq!(
+        updated.features["UserMedia"]["articles_preview_enabled"],
+        original.features["UserMedia"]["articles_preview_enabled"]
+    );
+    assert_eq!(updated.features["Viewer"], original.features["Viewer"]);
+
+    let patch = r#"{"query_ids":{"Viewer":"manual_viewer"},"field_toggles":{"UserByScreenName":{"custom_toggle":true}},"public_bearer":"synthetic_public_manual"}"#;
+    let saved = params::save_override(dir.path(), patch).unwrap();
+    assert_eq!(saved.features, updated.features);
+    assert_eq!(saved.query_ids["Viewer"], "manual_viewer");
+    assert_eq!(
+        saved.query_ids["UserMedia"],
+        original.query_ids["UserMedia"]
+    );
+    assert!(saved.field_toggles["UserByScreenName"]["custom_toggle"]);
+    assert!(!saved.field_toggles["UserByScreenName"]["withAuxiliaryUserLabels"]);
+    let (reloaded, _) = params::load(dir.path());
+    assert_eq!(reloaded.public_bearer, "synthetic_public_manual");
+    assert_eq!(reloaded.features, saved.features);
+    assert_eq!(reloaded.field_toggles, saved.field_toggles);
+    assert_eq!(reloaded.query_ids, saved.query_ids);
+
+    let before = fs::read(&path).unwrap();
+    for patch in [
+        "[]",
+        "{",
+        r#"{"features":{"UserMedia":{"custom_flag":"true"}}}"#,
+        r#"{"query_ids":{"Viewer":""}}"#,
+        r#"{"public_bearer":"invalid bearer"}"#,
+        r#"{"version":1}"#,
+    ] {
+        assert!(params::save_override(dir.path(), patch).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn successful_refresh_commits_and_failure_preserves_original_exactly() {
     let dir = directory();
     let path = dir.path().join("platform.json");
