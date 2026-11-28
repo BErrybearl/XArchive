@@ -67,17 +67,42 @@ function Get-PeInfo([string]$Path) {
         return [pscustomobject]@{ Subsystem = $subsystem; Machine = ('0x{0:x4}' -f $machine) }
     } finally { $reader.Dispose(); $stream.Dispose() }
 }
+function Assert-ReleaseNotices([string]$Name, [string]$Version) {
+    $notices = Get-Content -LiteralPath 'THIRD_PARTY_NOTICES.md' -Raw -Encoding utf8
+    if ($notices -notmatch 'Copyright \(c\) 2024 xdl contributors' -or $notices -notmatch '<!-- GENERATED-DEPENDENCIES -->') {
+        throw 'THIRD_PARTY_NOTICES.md 缺少上游 MIT 声明或依赖清单。'
+    }
+    $hostInfo = & rustc.exe -vV
+    if ($LASTEXITCODE -ne 0) { throw '无法读取 Rust 工具链。' }
+    $target = $hostInfo -creplace '^host: ', '' | Where-Object { $_ -match '^\S+-windows-msvc$' }
+    if (-not $target) { throw '请使用 Windows MSVC 工具链核对发布许可。' }
+
+    $tree = & cargo.exe tree --manifest-path src-tauri/Cargo.toml --locked --target $target --edges normal,build --prefix none --format '{p}'
+    if ($LASTEXITCODE -ne 0) { throw '无法读取发布依赖，未生成发布包。' }
+    $listed = @{}
+    foreach ($line in ($notices -split '\r?\n')) {
+        if ($line -match '^\| Rust \| (\S+) \| (\S+) \|') { $listed["$($Matches[1])@$($Matches[2])"] = $true }
+    }
+    $missing = foreach ($line in $tree) {
+        if ($line -match '^(\S+) v(\S+)') {
+            $dependency = "$($Matches[1])@$($Matches[2])"
+            if ($dependency -ne "$Name@$Version" -and -not $listed.ContainsKey($dependency)) { $dependency }
+        }
+    }
+    if ($missing) {
+        throw "THIRD_PARTY_NOTICES.md 缺少发布依赖，请更新并核对许可：$((@($missing) | Sort-Object -Unique) -join ', ')"
+    }
+}
 Push-Location $repo
 $stage = $null
 $zipStage = $null
 try {
-    $config = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw -Encoding utf8 | ConvertFrom-Json
     $manifest = Get-Content -LiteralPath 'src-tauri/Cargo.toml' -Raw -Encoding utf8
     $section = [regex]::Match($manifest, '(?ms)^\[package\]\s*\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
     $version = [regex]::Match($section, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
     $name = [regex]::Match($section, '(?m)^name\s*=\s*"([^"]+)"').Groups[1].Value
-    if (-not $version -or $version -ne $config.version -or $version -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
-        throw 'Cargo.toml 与 tauri.conf.json 版本必须一致且为有效版本号。'
+    if ($version -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
+        throw 'Cargo.toml 必须包含有效版本号。'
     }
     if ($env:CARGO_TARGET_DIR -or $env:CARGO_BUILD_TARGET) { throw '请清除 CARGO_TARGET_DIR/CARGO_BUILD_TARGET 后按仓库默认目标打包。' }
     $out = Assert-LocalPath $(if ([IO.Path]::IsPathRooted($OutputDirectory)) { $OutputDirectory } else { Join-Path $repo $OutputDirectory })
@@ -101,12 +126,12 @@ try {
         }
         if ((Test-Path -LiteralPath $zipPath) -and -not (Test-Path -LiteralPath $zipPath -PathType Leaf)) { throw 'zip 路径不是普通文件。' }
     }
-    # Generate before compiling: the EXE embeds this exact checkout's notices.
-    & (Join-Path $PSScriptRoot 'generate-notices.ps1')
+    # 核对将随包分发并嵌入 EXE 的许可清单。
+    Assert-ReleaseNotices $name $version
     if (-not $SkipBuild) {
-        & npm.cmd run tauri:build -- -- --locked
+        & cargo.exe build --release --manifest-path src-tauri/Cargo.toml --locked
         if ($LASTEXITCODE -ne 0) { throw 'release 构建失败，未生成发布包。' }
-    } else { Write-Host '跳过构建：调用者须已在本 worktree 成功运行 npm.cmd run tauri:build -- -- --locked。' }
+    } else { Write-Host '跳过构建：请确认已在当前 worktree 用同一份许可清单执行 cargo build --release --manifest-path src-tauri/Cargo.toml --locked。' }
     $metaRaw = & cargo.exe metadata --manifest-path src-tauri/Cargo.toml --format-version 1 --no-deps --locked --offline
     if ($LASTEXITCODE -ne 0) { throw '无法读取构建产物目录。' }
     $meta = ($metaRaw -join "`n") | ConvertFrom-Json
@@ -161,7 +186,7 @@ try {
     Write-Host "XArchive.exe：$($finalExe.Length) 字节；Windows GUI 子系统 $($pe.Subsystem)；Machine $($pe.Machine)"
     Write-Host "SHA-256：$finalHash"
     Write-Host "主产物摘要清单：$rootSums"
-    Write-Host '启动前置条件：匹配 EXE 架构的 Windows 10/11、WebView2 Runtime；浏览器登录需 Edge 或 Chrome；程序及数据目录可写。'
+    Write-Host '启动前置条件：匹配 EXE 架构的 Windows 10/11、默认浏览器、可写的程序及数据目录。'
     if ($Zip) { Write-Host "ZIP：$zipPath" }
 } finally {
     if ($stage -and (Test-Path -LiteralPath $stage)) {

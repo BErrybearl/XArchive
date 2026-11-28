@@ -28,14 +28,6 @@ jobs:
       - name: Repository gate
         run: pwsh -NoProfile -File scripts/check.ps1
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v7.1.0
-        with:
-          # package.json and package-lock.json require Node.js >=24.
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: package-lock.json
-
       - name: Set up Rust stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
         with:
@@ -47,20 +39,16 @@ jobs:
         with:
           workspaces: src-tauri -> target
 
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Build frontend
-        run: npm run build
-
-      - name: Test UI
-        run: npm run test:ui
-
-      - name: Check command coverage
-        run: node scripts/check-commands.mjs
-
       - name: Check Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 
       - name: Test Rust
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Set up Node.js for syntax checking
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Check WebUI JavaScript syntax
+        run: node --check src-tauri/webui/app.js

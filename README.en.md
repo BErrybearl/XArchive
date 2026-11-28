@@ -4,53 +4,47 @@
 
 [简体中文](README.md)
 
-A personal desktop tool for archiving media from X accounts. Built with Rust, Tauri 2, Svelte/TypeScript and SQLite, XArchive runs in its own window as a portable Windows EXE.
+XArchive is a personal archive tool for X. It ships as a single portable Windows executable built in Rust, with a local WebUI that runs in your default browser. No WebView2 or Node.js is required. The interface is currently in Simplified Chinese.
 
 ## Features
 
-- Manually start full archives or incremental updates for individual accounts.
-- Save images, videos, GIFs and post metadata, with content, quality and UTC date filters.
-- Keep account options, progress and retry queues locally; stop when rate limited and resume manually.
-- Inspect stored files, manage account data and import compatible legacy archives.
-- Browse media directly in folders: layout A groups by account and month; layout C groups by account, then media type (the default). Switch layouts or organize existing files, with stop and resume support.
-- Run windowless `import-legacy` / `verify` commands with JSON and Markdown reports, exit codes and a data directory lock to prevent concurrent use.
-- Automatically remove the current temporary legacy copy after a successful import verification, keeping the original archive intact.
-- Export local archives with full or incremental output and protection for modified files.
-- Use a dedicated Edge/Chrome login profile, Windows system or explicit proxy settings, and connection diagnostics.
-- Track login browsers with Windows Job Objects instead of invoking PowerShell, reducing behavior that may trigger antivirus false positives.
-- Light, dark and system themes; portable data location and EXE replacement updates.
-
-## Screenshot
-
-<!-- ![Overview in the light theme](docs/screenshot-overview.png) -->
-One overview screenshot in the light theme will be added at `docs/screenshot-overview.png`; no image is included yet. The application interface is currently in Simplified Chinese.
+- Run full archives or incremental updates for individual accounts, queue work across accounts, or update the entire archive with one click. Filter by content, quality and UTC date, track progress and retry failures.
+- New indexes in SQLite schema v7 and server-side pagination for the gallery, failure list and run history keep the interface responsive for large accounts and long-running jobs. Browse images, videos, GIFs and posts in the gallery, view original images in a lightbox and stream videos.
+- Run history and UI preferences such as theme, page size and the last selected account are stored in the local data directory. They survive clearing the browser cache.
+- Paste your `auth_token` and `ct0` manually to sign in. Windows DPAPI encrypts the saved credentials. Removing automatic browser-based cookie extraction reduces the risk of antivirus false positives.
+- Import legacy archives, verify and manage account data, and export full or incremental copies. Browse media directly in folders grouped by account and month or by account and media type.
 
 ## Install and use
 
-A single `XArchive.exe` is enough to run the application. Open-source licenses can be viewed in the application’s About panel. Releases also provide an optional ZIP containing the executable and accompanying documentation. Save the EXE in a writable folder, or extract the optional ZIP, then run `XArchive.exe`. Windows 10/11 and Microsoft Edge WebView2 Runtime are required; browser login also needs Edge or Chrome. End users do not need Rust or Node.js.
+On Windows 10 or 11, put `XArchive.exe` in a writable folder or extract the optional release ZIP, then double-click the EXE. You can also start it from the command line.
 
-Create a data directory, log in, add an account and start a full archive. See the [user guide (Simplified Chinese)](使用说明.md) for login, archive options, exports, backups and updates, and the [changelog (primarily in Chinese)](CHANGELOG.md) for version changes. No automatic update service is configured.
+```text
+XArchive.exe serve [--port 8765] [--no-open] [--data <directory>]
+```
+
+The service listens only on `127.0.0.1`, looks for an available port starting at `8765` by default, and opens your default browser. Starting it again with the same data directory reuses the running instance. Open-source licenses are available in the About panel.
+
+Initialize the data directory, sign in, then add an account and start a full archive. The [user guide (Simplified Chinese)](使用说明.md) covers archiving, exports, backups and updates. See the [changelog (Simplified Chinese)](CHANGELOG.md) for version changes. To update, replace the EXE.
 
 ## Build from source
 
-Use Windows, Rust stable with the MSVC toolchain (Rust 1.90+), Node.js 24+, Microsoft C++ Build Tools with desktop C++ support and the Windows SDK, and WebView2 Runtime. Install these tools and make Cargo available on `PATH`.
+Use Windows and the stable Rust MSVC toolchain (Rust 1.90+), with Cargo on `PATH`. Cargo embeds the WebUI directly, with no separate frontend build.
 
 ```powershell
-npm ci
-npm run tauri:build
+cargo build --release --manifest-path src-tauri/Cargo.toml --locked
 ```
 
-In PowerShell environments that restrict npm's `.ps1` launcher, use `npm.cmd ci` and `npm.cmd run tauri:build`. The portable executable is `src-tauri/target/release/xarchive.exe` with the default Cargo target directory. See [CONTRIBUTING.md](CONTRIBUTING.md) for checks and packaging commands.
+The portable executable is `src-tauri/target/release/xarchive.exe` with the default Cargo target directory. See [CONTRIBUTING.md](CONTRIBUTING.md) for checks and packaging commands.
 
 ## Data and privacy
 
-Archives, settings, browser profiles and encrypted saved login state stay on your computer. Saved credentials are encrypted with Windows DPAPI for the current Windows user. XArchive does not upload your archive or saved login state to a developer service. It sends authenticated requests to X to perform the operations you request, and downloads media from their source servers. A dedicated browser profile contains sensitive session data too; protect the whole data directory and backups. Moving to another computer or Windows user generally requires logging in again.
+Archives, settings and encrypted sign-in data stay on your computer. XArchive sends authenticated requests to X when you archive content and downloads media from their source servers. Protect your data directory and backups. Moving to another computer or Windows user generally requires signing in again.
 
 ## Disclaimer
 
 XArchive is an unofficial project and is not affiliated with, endorsed by or sponsored by X Corp. It uses internal interfaces of the X website, which can change without notice. Its use may violate X's Terms of Service and may cause account restrictions or suspension. You assume these risks.
 
-This project is intended for personal backup and archiving only. Respect content copyright and access restrictions. Do not use it for redistribution or large-scale scraping. Deleted or inaccessible content cannot be guaranteed to be archived. The software is provided without warranty; see the license.
+This project is intended for personal backup and archiving only. Respect content copyright and access restrictions. Do not use it for redistribution or large-scale scraping. Deleted or inaccessible content cannot be guaranteed to be archived. The software is provided without warranty. See the license for details.
 
 ## Acknowledgments and license
 
