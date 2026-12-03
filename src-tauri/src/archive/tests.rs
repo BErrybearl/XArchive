@@ -537,6 +537,41 @@ fn empty_first_page_is_an_interface_error_with_or_without_cursor() {
 }
 
 #[test]
+fn empty_account_with_explicit_timeline_end_completes_without_interface_error() {
+    let dir = directory();
+    let mut store = Store::open(dir.path()).unwrap();
+    let body = json!({"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[
+        {"type":"TimelineTerminateTimeline","direction":"Bottom"}
+    ]}}}}}});
+    let response = Response {
+        status: 200,
+        rate: RateLimit {
+            remaining: Some(100),
+            reset_at: Some(platform::client::now() + 1000),
+        },
+        body: serde_json::to_vec(&body).unwrap(),
+    };
+    let mut s = Session::default();
+    let mut n = network(&mut s, vec![response], Media::default());
+    let p = task(
+        &mut store,
+        &options(Mode::Full),
+        &AtomicBool::new(false),
+        &mut n,
+    );
+    assert!(p.error.is_none());
+    assert_eq!(p.outcome, "completed");
+    assert!(p.exhausted);
+    assert_eq!(p.tweets, 0);
+    assert!(
+        checkpoint(&store, "1", "full:UserMedia:all")
+            .unwrap()
+            .completed_at
+            .is_some()
+    );
+}
+
+#[test]
 fn exhausted_incomplete_scan_restarts_and_terminal_failures_keep_time_baseline() {
     let dir = directory();
     let mut store = Store::open(dir.path()).unwrap();

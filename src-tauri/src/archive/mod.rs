@@ -593,7 +593,20 @@ fn execute_inner(
             p.rate_limits = backend.rates();
             let has_entries = !page.tweets.is_empty() || page.unavailable > 0;
             if !has_entries && !seen_entries {
-                return Err(PlatformError::interface());
+                // 时间线明确结束且首页没有任何条目：合法的零媒体账号。
+                // 只有缺少结束标记时才是无法解析的接口变化。
+                if !page.ended {
+                    return Err(PlatformError::interface());
+                }
+                log(
+                    p,
+                    "首页没有媒体条目，账号可能没有可归档媒体；扫描结束",
+                    notify,
+                );
+                cp.cursor = None;
+                cp.exhausted = true;
+                save_checkpoint(store, target, &mode, &cp)?;
+                break;
             }
             seen_entries |= has_entries;
             empty_pages = if has_entries { 0 } else { empty_pages + 1 };

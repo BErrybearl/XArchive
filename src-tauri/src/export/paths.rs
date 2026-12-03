@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::layout::reserved_name;
 use std::{collections::HashSet, path::Component};
 pub(super) fn invalid(message: &str) -> StorageError {
     StorageError::Invalid(message.into())
@@ -95,20 +96,6 @@ pub(super) fn clean_filename(raw: &str) -> String {
     }
     s
 }
-fn reserved_name(raw: &str) -> bool {
-    let stem = raw
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
-        || ["COM", "LPT"].iter().any(|p| {
-            stem.strip_prefix(p).is_some_and(|n| {
-                ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"].contains(&n)
-            })
-        })
-}
 pub(super) fn export_path(directory: &Path, relative: &str) -> Result<PathBuf> {
     let name = relative
         .strip_prefix("media/")
@@ -149,14 +136,13 @@ pub(super) fn account_folder(store: &Store, account: &str, _screen: &str) -> Res
 pub(super) fn extension(entity: &Entity) -> String {
     // Storage filenames already reflect content detection. Keep that extension
     // when copying, including media whose server MIME disagrees with its bytes.
-    if let Some((_, ext)) = entity.stored_path.rsplit_once('.') {
-        if ext != "bin"
-            && !ext.is_empty()
-            && ext.len() <= 10
-            && ext.bytes().all(|c| c.is_ascii_alphanumeric())
-        {
-            return ext.to_ascii_lowercase();
-        }
+    if let Some((_, ext)) = entity.stored_path.rsplit_once('.')
+        && ext != "bin"
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && ext.bytes().all(|c| c.is_ascii_alphanumeric())
+    {
+        return ext.to_ascii_lowercase();
     }
     let ext = match entity.mime.as_str() {
         "image/jpeg" => "jpg",
@@ -175,10 +161,11 @@ pub(super) fn extension(entity: &Entity) -> String {
         .original_filename
         .rsplit_once('.')
         .map(|(_, e)| e)
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && ext.bytes().all(|c| c.is_ascii_alphanumeric())
     {
-        if !ext.is_empty() && ext.len() <= 10 && ext.bytes().all(|c| c.is_ascii_alphanumeric()) {
-            return ext.to_ascii_lowercase();
-        }
+        return ext.to_ascii_lowercase();
     }
     "bin".into()
 }

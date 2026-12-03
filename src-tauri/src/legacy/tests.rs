@@ -240,6 +240,7 @@ fn readonly_original_unchanged_and_no_sidecars_created() {
     assert!(!dir.path().join("legacy.db-shm").exists());
     // TempDir cleanup needs to remove the synthetic readonly file on Windows.
     let mut permissions = fs::metadata(&file).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
     permissions.set_readonly(false);
     fs::set_permissions(file, permissions).unwrap();
 }

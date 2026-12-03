@@ -19,56 +19,37 @@
   --danger: #a03536;
   --shadow: 0 1px 2px #3224140a, 0 4px 14px #32241405;
   --overlay: #231b166e;
+  /* 深色调色板：显式深色与跟随系统深色共用这一份取值 */
+  --dark-bg: #201e1d; --dark-rail: #242120; --dark-surface: #292624; --dark-subtle: #322d2a; --dark-hero: #3c2f29;
+  --dark-text: #f4ece3; --dark-soft: #d0c3b8; --dark-muted: #b5a89e; --dark-line: #433b36; --dark-input-line: #63544a;
+  --dark-accent: #eda788; --dark-accent-hover: #ffc1a5; --dark-on-accent: #2c1a12; --dark-tint: #492f27;
+  --dark-green: #90c9a7; --dark-amber: #e8b96a; --dark-danger: #f2a1a1; --dark-shadow: 0 2px 12px #120c092b;
+  --dark-overlay: #0e0a08b3;
   font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
   font-size: 100%;
   font-variant-numeric: tabular-nums;
 }
 
+/* 深色主题：显式深色总是生效，跟随系统时在系统深色下生效 */
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #201e1d;
-  --rail: #242120;
-  --surface: #292624;
-  --subtle: #322d2a;
-  --hero: #3c2f29;
-  --text: #f4ece3;
-  --soft: #d0c3b8;
-  --muted: #b5a89e;
-  --line: #433b36;
-  --input-line: #63544a;
-  --accent: #eda788;
-  --accent-hover: #ffc1a5;
-  --on-accent: #2c1a12;
-  --tint: #492f27;
-  --green: #90c9a7;
-  --amber: #e8b96a;
-  --danger: #f2a1a1;
-  --shadow: 0 2px 12px #120c092b;
-  --overlay: #0e0a08b3;
+  --bg: var(--dark-bg); --rail: var(--dark-rail); --surface: var(--dark-surface); --subtle: var(--dark-subtle);
+  --hero: var(--dark-hero); --text: var(--dark-text); --soft: var(--dark-soft); --muted: var(--dark-muted);
+  --line: var(--dark-line); --input-line: var(--dark-input-line); --accent: var(--dark-accent);
+  --accent-hover: var(--dark-accent-hover); --on-accent: var(--dark-on-accent); --tint: var(--dark-tint);
+  --green: var(--dark-green); --amber: var(--dark-amber); --danger: var(--dark-danger);
+  --shadow: var(--dark-shadow); --overlay: var(--dark-overlay);
 }
 
 @media (prefers-color-scheme: dark) {
   :root[data-theme="system"] {
     color-scheme: dark;
-    --bg: #201e1d;
-    --rail: #242120;
-    --surface: #292624;
-    --subtle: #322d2a;
-    --hero: #3c2f29;
-    --text: #f4ece3;
-    --soft: #d0c3b8;
-    --muted: #b5a89e;
-    --line: #433b36;
-    --input-line: #63544a;
-    --accent: #eda788;
-    --accent-hover: #ffc1a5;
-    --on-accent: #2c1a12;
-    --tint: #492f27;
-    --green: #90c9a7;
-    --amber: #e8b96a;
-    --danger: #f2a1a1;
-    --shadow: 0 2px 12px #120c092b;
-    --overlay: #0e0a08b3;
+    --bg: var(--dark-bg); --rail: var(--dark-rail); --surface: var(--dark-surface); --subtle: var(--dark-subtle);
+    --hero: var(--dark-hero); --text: var(--dark-text); --soft: var(--dark-soft); --muted: var(--dark-muted);
+    --line: var(--dark-line); --input-line: var(--dark-input-line); --accent: var(--dark-accent);
+    --accent-hover: var(--dark-accent-hover); --on-accent: var(--dark-on-accent); --tint: var(--dark-tint);
+    --green: var(--dark-green); --amber: var(--dark-amber); --danger: var(--dark-danger);
+    --shadow: var(--dark-shadow); --overlay: var(--dark-overlay);
   }
 }
 
@@ -237,9 +218,8 @@ progress::-webkit-progress-value { border-radius: 999px; background: var(--accen
 .log-line + .log-line { border-top: 1px solid var(--line); }
 
 .filter-bar { display: flex; gap: .55rem; align-items: flex-end; flex-wrap: wrap; }
-.filter-bar .wide { min-width: min(100%, 12rem); flex: 1 1 12rem; }
 .filter-bar .field { flex: 0 1 auto; }
-.filter-bar .field.wide { flex: 1 1 12rem; }
+.filter-bar .wide { min-width: min(100%, 12rem); flex: 1 1 12rem; }
 .filter-bar input[type="date"] { min-width: 8.2rem; }
 .results { display: grid; gap: .85rem; min-width: 0; }
 .empty { border: 1px dashed var(--input-line); border-radius: 11px; padding: 1.65rem .8rem; color: var(--muted); text-align: center; font-size: .875rem; }

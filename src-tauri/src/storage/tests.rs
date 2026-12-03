@@ -1090,3 +1090,40 @@ fn ui_preferences_persist_and_v6_reads_return_empty_results() {
         ]
     );
 }
+
+#[test]
+fn write_connection_uses_wal_normal_and_hot_path_indexes_exist() {
+    let dir = isolated_directory();
+    let store = Store::open(dir.path()).unwrap();
+    let journal: String = store
+        .connection()
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(journal.to_ascii_lowercase(), "wal");
+    let synchronous: i64 = store
+        .connection()
+        .pragma_query_value(None, "synchronous", |r| r.get(0))
+        .unwrap();
+    assert_eq!(synchronous, 1);
+    for index in [
+        "idx_media_sources_tweet_id",
+        "idx_export_files_entity_id",
+        "idx_archive_retries_tweet_id",
+    ] {
+        let found: bool = store
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?1)",
+                [index],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(found, "{index} 缺失");
+    }
+    let read = Store::open_readonly(dir.path()).unwrap();
+    let query_only: i64 = read
+        .connection()
+        .pragma_query_value(None, "query_only", |r| r.get(0))
+        .unwrap();
+    assert_eq!(query_only, 1);
+}

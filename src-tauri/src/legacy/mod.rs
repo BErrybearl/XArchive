@@ -332,7 +332,9 @@ fn has_table(db: &Connection, name: &str) -> Result<bool> {
         .optional()?
         .is_some())
 }
-fn load(db: &Connection) -> Result<(HashMap<String, Person>, Vec<Tweet>, Vec<Source>)> {
+type LegacyData = (HashMap<String, Person>, Vec<Tweet>, Vec<Source>);
+
+fn load(db: &Connection) -> Result<LegacyData> {
     // The supported v4 base columns are probed even on an empty database.
     let mut users = HashMap::new();
     let mut statement = db.prepare("SELECT user_id,screen_name,display_name FROM users")?;
@@ -534,16 +536,16 @@ fn migrate(
             continue;
         }
         for id in tweet_targets.into_iter().flatten() {
-            if let Some(target) = users.get(*id) {
-                if let Err(e) = store.save_tweet(
+            if let Some(target) = users.get(*id)
+                && let Err(e) = store.save_tweet(
                     &target.user(),
                     &author.user(),
                     &tweet.id,
                     tweet.text.as_deref(),
                     tweet.created.as_deref(),
-                ) {
-                    report.mismatches.push(format!("推文 {}：{e}", tweet.id));
-                }
+                )
+            {
+                report.mismatches.push(format!("推文 {}：{e}", tweet.id));
             }
         }
     }
@@ -720,12 +722,12 @@ fn verify(
                 .mismatches
                 .push(format!("旧库媒体为空：{}", source.label()));
         }
-        if let Some(declared) = source.digest.as_ref().filter(|d| !d.is_empty()) {
-            if declared.to_ascii_lowercase() != old.0 {
-                report
-                    .mismatches
-                    .push(format!("旧库摘要与 BLOB 不一致：{}", source.label()));
-            }
+        if let Some(declared) = source.digest.as_ref().filter(|d| !d.is_empty())
+            && declared.to_ascii_lowercase() != old.0
+        {
+            report
+                .mismatches
+                .push(format!("旧库摘要与 BLOB 不一致：{}", source.label()));
         }
         let group = candidates
             .entry((source.target.clone(), old.0.clone(), old.1))

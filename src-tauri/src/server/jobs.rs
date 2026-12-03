@@ -1,7 +1,7 @@
 use super::{
-    AppState, TICK,
+    AppState, QUEUE_IDLE,
     api::{ApiError, ApiResult},
-    database_exists, lock, try_lock,
+    database_exists, lock_recover, try_lock,
 };
 use crate::{
     archive, auth, legacy,
@@ -15,7 +15,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
 };
 
 #[derive(Default)]
@@ -26,20 +25,18 @@ pub(crate) struct TaskStatus<T> {
 
 impl<T: Clone + Default> TaskStatus<T> {
     pub(crate) fn status(&self) -> ApiResult<T> {
-        Ok(lock(&self.progress)?.clone())
+        Ok(lock_recover(&self.progress).clone())
     }
 
     pub(crate) fn begin(&self, progress: T) -> ApiResult<T> {
-        let mut current = lock(&self.progress)?;
+        let mut current = lock_recover(&self.progress);
         self.cancel.store(false, Ordering::Relaxed);
         *current = progress.clone();
         Ok(progress)
     }
 
     pub(crate) fn update(&self, progress: T) {
-        if let Ok(mut current) = self.progress.lock() {
-            *current = progress;
-        }
+        *lock_recover(&self.progress) = progress;
     }
 
     pub(crate) fn stop(&self) {
@@ -80,20 +77,13 @@ impl AppState {
         };
         let mut history = new_history("archive", mode, now());
         history.screen_name = account.into();
-        let mut progress = match self.platform_session.lock() {
-            Ok(mut session) => {
-                archive::run(root, &mut session, options, &self.archive.cancel, |p| {
-                    if p.running {
-                        self.archive.update(p);
-                    }
-                })
-            }
-            Err(_) => archive::Progress {
-                stage: "归档未完成".into(),
-                outcome: "incomplete".into(),
-                summary: "接口状态暂不可用".into(),
-                ..archive_start(account.into())
-            },
+        let mut progress = {
+            let mut session = lock_recover(&self.platform_session);
+            archive::run(root, &mut session, options, &self.archive.cancel, |p| {
+                if p.running {
+                    self.archive.update(p);
+                }
+            })
         };
         progress.running = false;
         if let Some(target) = &progress.target {
@@ -125,11 +115,57 @@ impl AppState {
     pub(super) fn schedule_queue(&self) {
         while !self.is_stopping() {
             self.run_next();
-            thread::sleep(TICK);
+            // 入队、恢复与退出都会唤醒；超时只作为兜底。
+            self.wait_queue(QUEUE_IDLE);
         }
     }
 
     fn run_next(&self) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_next_inner())).is_err()
+        {
+            self.settle_panicked_item();
+        }
+    }
+
+    /// 队列条目执行中 panic 后强制结算，避免条目永久停在执行中。
+    fn settle_panicked_item(&self) {
+        let current = lock_recover(&self.queue).snapshot().current;
+        let Some(item) = current else {
+            self.reset_after_panic();
+            return;
+        };
+        let root = self.root().ok();
+        let summary = "归档任务异常终止，已结算队列条目".to_owned();
+        if let Some(root) = &root {
+            let mut history = new_history(
+                "archive",
+                mode_key(item.mode),
+                item.started_at.unwrap_or_else(now),
+            );
+            history.screen_name = item.screen_name.clone();
+            history.outcome = "incomplete".into();
+            history.summary = summary.clone();
+            let _ = record_history(root, history);
+        }
+        lock_recover(&self.queue).finish_current("incomplete", summary, None, now());
+        let mut progress = lock_recover(&self.archive.progress).clone();
+        progress.running = false;
+        progress.outcome = "incomplete".into();
+        progress.summary = "归档任务异常终止".into();
+        progress.finished_at = Some(now());
+        self.archive.update(progress);
+    }
+
+    /// 后台任务 panic 后清理运行态，界面不再显示永久进行中。
+    pub(super) fn reset_after_panic(&self) {
+        self.cancel_jobs();
+        self.archive.clear();
+        self.export.clear();
+        self.layout.clear();
+        self.import.clear();
+    }
+
+    fn run_next_inner(&self) {
         // 持有存储锁后才将条目标记为执行中，避免和手动任务抢占。
         let Ok(_storage) = self.acquire_storage() else {
             return;
@@ -138,11 +174,9 @@ impl AppState {
             return;
         }
         let Ok(root) = self.root() else { return };
-        let item = self.queue.lock().ok().and_then(|mut queue| {
-            (!self.is_stopping())
-                .then(|| queue.next_ready(now()))
-                .flatten()
-        });
+        let item = (!self.is_stopping())
+            .then(|| lock_recover(&self.queue).next_ready(now()))
+            .flatten();
         let Some(item) = item else { return };
         let result = (|| {
             let settings = Store::open(&root)?
@@ -168,12 +202,11 @@ impl AppState {
                 (progress.outcome, progress.summary, reset_at)
             }
             Err(ApiError(_, message)) => {
-                let mode = match item.mode {
-                    archive::Mode::Full => "full",
-                    archive::Mode::Incremental => "incremental",
-                    archive::Mode::Retry => "retry",
-                };
-                let mut history = new_history("archive", mode, item.started_at.unwrap_or_else(now));
+                let mut history = new_history(
+                    "archive",
+                    mode_key(item.mode),
+                    item.started_at.unwrap_or_else(now),
+                );
                 history.screen_name = item.screen_name;
                 history.outcome = "incomplete".into();
                 history.summary = message.clone();
@@ -184,9 +217,7 @@ impl AppState {
                 ("incomplete".into(), summary, None)
             }
         };
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.finish_current(&outcome, summary, reset_at, now());
-        }
+        lock_recover(&self.queue).finish_current(&outcome, summary, reset_at, now());
     }
 
     pub(super) fn import_status(&self) -> ApiResult<ImportStatus> {
@@ -282,6 +313,14 @@ impl AppState {
         let root = self.root()?;
         let mut session = try_lock(&self.platform_session, "接口操作正在进行")?;
         Ok(action(&root, &mut session))
+    }
+}
+
+fn mode_key(mode: archive::Mode) -> &'static str {
+    match mode {
+        archive::Mode::Full => "full",
+        archive::Mode::Incremental => "incremental",
+        archive::Mode::Retry => "retry",
     }
 }
 

@@ -13,7 +13,7 @@ fn transform(input: &[u8], decrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
     use zeroize::Zeroize;
 
     let length = u32::try_from(input.len()).map_err(|_| AuthError::Protection)?;
-    let mut source = CRYPT_INTEGER_BLOB {
+    let source = CRYPT_INTEGER_BLOB {
         cbData: length,
         pbData: input.as_ptr() as *mut u8,
     };
@@ -25,7 +25,7 @@ fn transform(input: &[u8], decrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
     let succeeded = unsafe {
         if decrypt {
             CryptUnprotectData(
-                &mut source,
+                &source,
                 ptr::null_mut(),
                 ptr::null(),
                 ptr::null(),
@@ -35,7 +35,7 @@ fn transform(input: &[u8], decrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
             )
         } else {
             CryptProtectData(
-                &mut source,
+                &source,
                 ptr::null(),
                 ptr::null(),
                 ptr::null(),

@@ -24,6 +24,7 @@ pub fn list_archived_accounts(root: &Path) -> Result<Vec<ArchivedAccount>> {
         return Ok(Vec::new());
     }
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
     validate_database(&connection)?;
     let c = connection.unchecked_transaction()?;
     let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -398,12 +399,10 @@ impl Store {
             ))
         })? {
             let (relative, length, digest) = row?;
-            let path = media_path(&self.root, &relative)?;
-            if !path.is_file() {
-                report.missing_files.push(relative);
-            } else if path.metadata()?.len() != sql_unsigned(length)? || hash_file(&path)? != digest
-            {
-                report.changed_files.push(relative);
+            match media_file_state(&self.root, &relative, length, &digest)? {
+                MediaFileState::Intact => {}
+                MediaFileState::Missing => report.missing_files.push(relative),
+                MediaFileState::Changed => report.changed_files.push(relative),
             }
         }
         // User-added files have no account identity; report them globally without

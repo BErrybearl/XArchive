@@ -13,6 +13,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, VecDeque},
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -143,10 +144,12 @@ pub struct Progress {
     pub accounts: Vec<AccountResult>,
     pub issues: Vec<Issue>,
     pub error: Option<String>,
-    pub logs: Vec<String>,
+    pub logs: VecDeque<String>,
     #[serde(skip)]
     last_push: Option<Instant>,
 }
+/// 问题清单只保留有限条目，避免大批损坏文件拖慢进度传输与内存。
+const MAX_ISSUES: usize = 500;
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -163,9 +166,18 @@ fn push(p: &mut Progress, force: bool, notify: &mut impl FnMut(Progress)) {
     }
 }
 fn log(p: &mut Progress, msg: String) {
-    p.logs.push(msg);
+    p.logs.push_back(msg);
     if p.logs.len() > 200 {
-        p.logs.remove(0);
+        p.logs.pop_front();
+    }
+}
+fn push_issue(p: &mut Progress, mut item: Issue) {
+    if p.issues.len() < MAX_ISSUES {
+        p.issues.push(item);
+    } else if p.issues.len() == MAX_ISSUES {
+        item.reason = "truncated".into();
+        item.message = format!("问题过多，仅保留前 {MAX_ISSUES} 条；后续问题见日志");
+        p.issues.push(item);
     }
 }
 fn issue(
@@ -176,15 +188,18 @@ fn issue(
     reason: &str,
     message: &str,
 ) {
-    p.issues.push(Issue {
-        account: account.into(),
-        entity_id: file.entity_id,
-        path: storage::friendly_path(&directory.join(&file.path))
-            .to_string_lossy()
-            .into_owned(),
-        reason: reason.into(),
-        message: message.into(),
-    });
+    push_issue(
+        p,
+        Issue {
+            account: account.into(),
+            entity_id: file.entity_id,
+            path: storage::friendly_path(&directory.join(&file.path))
+                .to_string_lossy()
+                .into_owned(),
+            reason: reason.into(),
+            message: message.into(),
+        },
+    );
     log(p, format!("{}：{}（{}）", file.path, message, reason));
 }
 
@@ -267,7 +282,11 @@ pub fn run(
         p.stage,
         p.copied,
         p.skipped,
-        p.issues.len()
+        if p.issues.len() > MAX_ISSUES {
+            format!("超过 {MAX_ISSUES}")
+        } else {
+            p.issues.len().to_string()
+        }
     );
     log(&mut p, summary);
     push(&mut p, true, &mut notify);
@@ -327,6 +346,8 @@ fn execute(
             )?;
             push(p, true, notify);
             let existing = manifest(&store, id)?;
+            let existing_by_entity: HashMap<i64, &Manifest> =
+                existing.iter().map(|file| (file.entity_id, file)).collect();
             // A deleted export directory is a user deletion; never recreate it implicitly.
             if !directory.is_dir() {
                 for file in &existing {
@@ -345,7 +366,8 @@ fn execute(
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let file = if let Some(file) = existing.iter().find(|f| f.entity_id == entity.id) {
+                // 清单按实体编号建索引，避免逐个文件线性扫描。
+                let file = if let Some(file) = existing_by_entity.get(&entity.id) {
                     Manifest {
                         entity_id: file.entity_id,
                         path: file.path.clone(),
@@ -435,15 +457,18 @@ fn execute(
             if options.account.is_some() {
                 return Err(e);
             }
-            p.issues.push(Issue {
-                account: account.user_id.clone(),
-                entity_id: 0,
-                path: storage::friendly_path(&output)
-                    .to_string_lossy()
-                    .into_owned(),
-                reason: "account_failed".into(),
-                message: e.to_string(),
-            });
+            push_issue(
+                p,
+                Issue {
+                    account: account.user_id.clone(),
+                    entity_id: 0,
+                    path: storage::friendly_path(&output)
+                        .to_string_lossy()
+                        .into_owned(),
+                    reason: "account_failed".into(),
+                    message: e.to_string(),
+                },
+            );
             log(p, format!("{} 导出失败：{e}", account.screen_name));
             push(p, true, notify);
         }
@@ -595,6 +620,7 @@ fn verify_file(
         length == size && storage::hex_digest(&hash.finalize()) == digest,
     ))
 }
+#[allow(clippy::too_many_arguments)]
 fn copy_verified(
     source: &Path,
     destination: &Path,
@@ -676,6 +702,7 @@ fn copy_verified(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_index(
     store: &Store,
     id: i64,
@@ -688,6 +715,8 @@ fn rebuild_index(
 ) -> Result<Option<usize>> {
     p.stage = "核对并写入索引".into();
     push(p, true, notify);
+    let entities_by_id: HashMap<i64, &Entity> =
+        entities.iter().map(|entity| (entity.id, entity)).collect();
     let mut entries = Vec::new();
     for file in manifest(store, id)? {
         if cancel.load(Ordering::Relaxed) {
@@ -729,9 +758,9 @@ fn rebuild_index(
         if file.state != FileState::Written {
             mark_written(store, id, file.entity_id)?;
         }
-        let entity = entities
-            .iter()
-            .find(|e| e.id == file.entity_id)
+        let entity = entities_by_id
+            .get(&file.entity_id)
+            .copied()
             .ok_or_else(|| invalid("导出清单实体缺失"))?;
         entries.push(IndexEntry {
             path: file.path,
@@ -753,18 +782,7 @@ fn rebuild_index(
     atomic_write(&directory.join("index.csv"), &csv)?;
     Ok(Some(entries.len()))
 }
-pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    storage::check_path(path)?;
-    let parent = path.parent().ok_or_else(|| invalid("文件路径无效"))?;
-    let mut f = NamedTempFile::new_in(parent)?;
-    f.write_all(bytes)?;
-    f.as_file().sync_all()?;
-    storage::check_path(path)?;
-    f.persist(path)
-        .map_err(|e| StorageError::Io(e.error))?
-        .sync_all()?;
-    Ok(())
-}
+pub(super) use crate::storage::atomic_write;
 
 #[cfg(test)]
 mod tests;

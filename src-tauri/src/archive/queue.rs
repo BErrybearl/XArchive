@@ -36,6 +36,9 @@ pub struct QueueSnapshot {
     pub items: Vec<QueueItem>,
 }
 
+/// 已结束条目只保留最近这些条，长会话不会无界占用内存。
+const MAX_HISTORY: usize = 200;
+
 /// 调用方可用 Mutex 共享队列，状态转换通过 &mut self 串行执行。
 #[derive(Debug, Default)]
 pub struct ArchiveQueue {
@@ -142,6 +145,10 @@ impl ArchiveQueue {
         if outcome == "rate_limit" {
             self.cooldown_until = reset_at;
             self.pause(Some("触发限流，已暂停队列".into()));
+        }
+        if self.items.len() > MAX_HISTORY {
+            let excess = self.items.len() - MAX_HISTORY;
+            self.items.drain(..excess);
         }
     }
 
@@ -251,6 +258,24 @@ mod tests {
         assert!(queue.next_ready(50).is_none());
         queue.resume();
         assert_eq!(queue.next_ready(51).unwrap().id, items[2].id);
+    }
+
+    #[test]
+    fn finished_history_keeps_only_the_latest_entries() {
+        let mut queue = ArchiveQueue::default();
+        let total = MAX_HISTORY as u64 + 20;
+        for i in 0..total {
+            queue.enqueue(vec![format!("user{i}")], Mode::Incremental);
+            assert!(queue.next_ready(i).is_some());
+            queue.finish_current("completed", String::new(), None, i);
+        }
+        let snapshot = queue.snapshot();
+        assert_eq!(snapshot.items.len(), MAX_HISTORY);
+        assert_eq!(snapshot.items[0].screen_name, "user20");
+        assert_eq!(
+            snapshot.items.last().unwrap().screen_name,
+            format!("user{}", total - 1)
+        );
     }
 
     #[test]

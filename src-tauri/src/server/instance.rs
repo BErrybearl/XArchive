@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -159,28 +158,59 @@ impl Drop for Marker {
 
 pub(super) fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(windows)]
-    let mut command = {
-        use std::os::windows::process::CommandExt;
-        let mut command = Command::new("cmd.exe");
-        // start 的第一个引号参数是窗口标题，URL 来自本服务生成的固定格式。
-        command
-            .args(["/D", "/C"])
-            .raw_arg(format!("start \"\" \"{url}\""))
-            .creation_flags(0x08000000);
-        command
-    };
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        const SW_SHOWNORMAL: i32 = 1;
+        let to_wide = |s: &str| {
+            OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
+        let op = to_wide("open");
+        let target = to_wide(url);
+        let result = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result > 32 {
+            Ok(())
+        } else {
+            Err("无法打开默认浏览器".into())
+        }
+    }
     #[cfg(not(windows))]
-    let mut command = {
-        let mut command = Command::new(if cfg!(target_os = "macos") {
+    {
+        let mut command = std::process::Command::new(if cfg!(target_os = "macos") {
             "open"
         } else {
             "xdg-open"
         });
         command.arg(url);
         command
-    };
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|_| "无法打开默认浏览器".into())
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| "无法打开默认浏览器".into())
+    }
 }

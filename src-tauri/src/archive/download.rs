@@ -143,7 +143,17 @@ struct CheckedBody<R> {
 impl<R: Read> Read for CheckedBody<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.body.read(buf)?;
-        self.read += n as u64;
+        // 已读长度只增不减；溢出或超过声明长度都说明内容不可信。
+        self.read = self
+            .read
+            .checked_add(n as u64)
+            .ok_or_else(|| std::io::Error::other("媒体长度超出范围"))?;
+        if self.expected.is_some_and(|expected| self.read > expected) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "媒体内容超出声明长度",
+            ));
+        }
         if n == 0 && (self.read == 0 || self.expected.is_some_and(|n| n != self.read)) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,

@@ -201,13 +201,12 @@ pub fn refresh(root: &Path, session: &mut Session) -> RefreshResult {
             }
         }
         Err(error) => {
-            notices.push("刷新未保存，原 platform.json 保持不变".into());
-            RefreshResult {
-                ok: false,
-                updated_operations: Vec::new(),
-                notices,
-                error: Some(error),
-            }
+            let mut failed = RefreshResult::failure(error);
+            // 保留本次读取与探测告警，再追加失败说明。
+            let mut combined = notices;
+            combined.append(&mut failed.notices);
+            failed.notices = combined;
+            failed
         }
     }
 }
