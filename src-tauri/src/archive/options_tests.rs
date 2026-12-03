@@ -180,8 +180,10 @@ fn progress_throttle_keeps_key_events_and_log_limit() {
             .any(|p| p.logs.last().is_some_and(|s| s.contains("失败 ·")))
     );
     assert!(!events.last().unwrap().running);
-    let mut p = Progress::default();
-    p.last_push = Some(Instant::now() - Duration::from_millis(151));
+    let mut p = Progress {
+        last_push: Some(Instant::now() - Duration::from_millis(151)),
+        ..Progress::default()
+    };
     let mut sent = 0;
     push(&mut p, false, &mut |_| sent += 1);
     assert_eq!(sent, 1);
@@ -304,9 +306,11 @@ fn quality_url_selection_and_existing_source_survives_quality_change() {
         &serde_json::from_slice(&page(vec![moving(1, "video"), tweet(2, 13)], None).body).unwrap(),
     )
     .unwrap();
-    let mut prefs = Preferences::default();
-    prefs.video_quality = "medium".into();
-    prefs.image_quality = "large".into();
+    let prefs = Preferences {
+        video_quality: "medium".into(),
+        image_quality: "large".into(),
+        ..Preferences::default()
+    };
     assert!(
         prefs
             .select_quality(&parsed.tweets[0].media[0])
@@ -384,9 +388,11 @@ fn retry_limit_changes_reclassify_durable_queue() {
 fn settings_roundtrip_and_invalid_selection_do_not_overwrite() {
     let d = directory();
     let path = d.path().join("archive-options.json");
-    let mut s = Settings::default();
-    s.target = "fixture".into();
-    s.include_timeline = true;
+    let mut s = Settings {
+        target: "fixture".into(),
+        include_timeline: true,
+        ..Settings::default()
+    };
     s.preferences = Preferences {
         media_types: Some(MediaTypes {
             image: true,

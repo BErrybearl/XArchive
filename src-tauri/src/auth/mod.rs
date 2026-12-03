@@ -4,11 +4,10 @@ use crate::{platform, storage};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt, fs,
-    io::{Read, Write},
+    io::Read,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tempfile::NamedTempFile;
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -154,12 +153,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     check(path)?;
     let parent = path.parent().ok_or(AuthError::Io)?;
     fs::create_dir_all(parent).map_err(|_| AuthError::Io)?;
-    let mut file = NamedTempFile::new_in(parent).map_err(|_| AuthError::Io)?;
-    file.write_all(bytes).map_err(|_| AuthError::Io)?;
-    file.as_file().sync_all().map_err(|_| AuthError::Io)?;
-    file.persist(path).map_err(|_| AuthError::Io)?;
-    // Rename is the commit point. No additional fallible operation reports a false failure.
-    Ok(())
+    // 改名是提交点，之后的失败不再报告为写入失败。
+    storage::atomic_write(path, bytes).map_err(|_| AuthError::Io)
 }
 
 fn load(root: &Path) -> Result<Option<SavedLogin>> {

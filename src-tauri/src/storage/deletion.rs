@@ -47,7 +47,6 @@ pub struct DeleteResult {
 struct Entity {
     id: i64,
     relative: String,
-    length: u64,
     remove: bool,
 }
 struct Plan {
@@ -59,6 +58,7 @@ struct Plan {
 }
 impl Store {
     fn delete_plan(&self, account: &str, scope: DeleteScope) -> Result<Plan> {
+        // 仅登记用户名、尚未绑定 user_id 的账号没有可删除的目标数据。
         let id = self.account_id(account)?.unwrap_or_default();
         let mut plan = Plan {
             preview: Default::default(),
@@ -120,7 +120,6 @@ impl Store {
             plan.entities.push(Entity {
                 id: entity,
                 relative,
-                length,
                 remove: !remaining,
             });
         }
@@ -254,7 +253,9 @@ impl Store {
         {
             return Err(invalid("请输入账号名确认移除"));
         }
+        // 空字符串不是合法账号，仅用于跳过目标数据操作，绝不用于匹配行。
         let id = self.account_id(account)?.unwrap_or_default();
+        let bound = !id.is_empty();
         let plan = self.delete_plan(account, scope)?;
         if options
             .preview_token
@@ -285,74 +286,80 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for source in &plan.sources {
-            tx.execute("DELETE FROM media_sources WHERE source_id=?1", [source])?;
-        }
-        // Drop stale references in the index only. Historical output files remain untouched.
-        tx.execute(
-            "DELETE FROM export_files WHERE export_id IN
-            (SELECT export_id FROM export_directories WHERE target_user_id=?1)
-            AND NOT EXISTS(SELECT 1 FROM media_sources s
-                WHERE s.target_user_id=?1 AND s.entity_id=export_files.entity_id)",
-            [&id],
-        )?;
-        if scope == DeleteScope::All {
+        if bound {
+            for source in &plan.sources {
+                tx.execute("DELETE FROM media_sources WHERE source_id=?1", [source])?;
+            }
+            // Drop stale references in the index only. Historical output files remain untouched.
             tx.execute(
-                "DELETE FROM export_directories WHERE target_user_id=?1",
+                "DELETE FROM export_files WHERE export_id IN
+                (SELECT export_id FROM export_directories WHERE target_user_id=?1)
+                AND NOT EXISTS(SELECT 1 FROM media_sources s
+                    WHERE s.target_user_id=?1 AND s.entity_id=export_files.entity_id)",
                 [&id],
             )?;
-        }
-        if scope == DeleteScope::All {
-            tx.execute("DELETE FROM archive_retries WHERE target_user_id=?1", [&id])?;
-        } else if let Some(kind) = scope.kind() {
-            tx.execute(
-                "DELETE FROM archive_retries WHERE target_user_id=?1 AND media_type=?2",
-                params![id, kind],
-            )?;
-        }
-        for entity in &plan.entities {
-            if entity.remove {
-                tx.execute("DELETE FROM export_files WHERE entity_id=?1", [entity.id])?;
-                tx.execute("DELETE FROM media_entities WHERE entity_id=?1", [entity.id])?;
-            } else if scope == DeleteScope::All {
-                tx.execute("UPDATE media_entities SET target_user_id=(SELECT target_user_id FROM media_sources WHERE entity_id=?1 ORDER BY source_id LIMIT 1) WHERE entity_id=?1 AND target_user_id=?2",params![entity.id,id])?;
+            if scope == DeleteScope::All {
+                tx.execute(
+                    "DELETE FROM export_directories WHERE target_user_id=?1",
+                    [&id],
+                )?;
             }
+            if scope == DeleteScope::All {
+                tx.execute("DELETE FROM archive_retries WHERE target_user_id=?1", [&id])?;
+            } else if let Some(kind) = scope.kind() {
+                tx.execute(
+                    "DELETE FROM archive_retries WHERE target_user_id=?1 AND media_type=?2",
+                    params![id, kind],
+                )?;
+            }
+            for entity in &plan.entities {
+                if entity.remove {
+                    tx.execute("DELETE FROM export_files WHERE entity_id=?1", [entity.id])?;
+                    tx.execute("DELETE FROM media_entities WHERE entity_id=?1", [entity.id])?;
+                } else if scope == DeleteScope::All {
+                    tx.execute("UPDATE media_entities SET target_user_id=(SELECT target_user_id FROM media_sources WHERE entity_id=?1 ORDER BY source_id LIMIT 1) WHERE entity_id=?1 AND target_user_id=?2",params![entity.id,id])?;
+                }
+            }
+            for tweet in &plan.tweets {
+                tx.execute(
+                    "DELETE FROM archive_tweets WHERE target_user_id=?1 AND tweet_id=?2",
+                    params![id, tweet],
+                )?;
+                tx.execute("DELETE FROM tweets WHERE tweet_id=?1 AND NOT EXISTS(SELECT 1 FROM archive_tweets WHERE tweet_id=?1) AND NOT EXISTS(SELECT 1 FROM media_sources WHERE tweet_id=?1) AND NOT EXISTS(SELECT 1 FROM archive_retries WHERE tweet_id=?1)",[tweet])?;
+            }
+            // Discard full cursors as well as completion: resuming past deleted data would miss it.
+            tx.execute("DELETE FROM archive_checkpoints WHERE target_user_id=?1 AND (?2 OR mode LIKE 'full:%')",params![id,scope==DeleteScope::All])?;
         }
-        for tweet in &plan.tweets {
-            tx.execute(
-                "DELETE FROM archive_tweets WHERE target_user_id=?1 AND tweet_id=?2",
-                params![id, tweet],
-            )?;
-            tx.execute("DELETE FROM tweets WHERE tweet_id=?1 AND NOT EXISTS(SELECT 1 FROM archive_tweets WHERE tweet_id=?1) AND NOT EXISTS(SELECT 1 FROM media_sources WHERE tweet_id=?1) AND NOT EXISTS(SELECT 1 FROM archive_retries WHERE tweet_id=?1)",[tweet])?;
-        }
-        // Discard full cursors as well as completion: resuming past deleted data would miss it.
-        tx.execute("DELETE FROM archive_checkpoints WHERE target_user_id=?1 AND (?2 OR mode LIKE 'full:%')",params![id,scope==DeleteScope::All])?;
         if scope == DeleteScope::All {
-            tx.execute("DELETE FROM archive_runs WHERE target_user_id=?1", [&id])?;
-            tx.execute(
-                "DELETE FROM account_profiles WHERE screen_name=?1 OR target_user_id=?2",
-                params![n, id],
-            )?;
+            if bound {
+                tx.execute("DELETE FROM archive_runs WHERE target_user_id=?1", [&id])?;
+                tx.execute(
+                    "DELETE FROM account_profiles WHERE screen_name=?1 OR target_user_id=?2",
+                    params![n, id],
+                )?;
+                tx.execute("DELETE FROM archives WHERE target_user_id=?1", [&id])?;
+                for user in &plan.users {
+                    tx.execute("DELETE FROM users WHERE user_id=?1 AND NOT EXISTS(SELECT 1 FROM tweets WHERE author_user_id=?1) AND NOT EXISTS(SELECT 1 FROM archives WHERE target_user_id=?1) AND NOT EXISTS(SELECT 1 FROM archive_checkpoints WHERE target_user_id=?1) AND NOT EXISTS(SELECT 1 FROM archive_runs WHERE target_user_id=?1) AND NOT EXISTS(SELECT 1 FROM account_profiles WHERE target_user_id=?1)",[user])?;
+                }
+            } else {
+                // 未绑定账号只移除登记信息，不触碰任何以空字符串匹配的数据。
+                tx.execute("DELETE FROM account_profiles WHERE screen_name=?1", [&n])?;
+            }
             tx.execute("UPDATE workspace_state SET selected_account='' WHERE selected_account=?1 COLLATE NOCASE",[&n])?;
-            tx.execute("DELETE FROM archives WHERE target_user_id=?1", [&id])?;
-            for user in &plan.users {
-                tx.execute("DELETE FROM users WHERE user_id=?1 AND NOT EXISTS(SELECT 1 FROM tweets WHERE author_user_id=?1) AND NOT EXISTS(SELECT 1 FROM archives WHERE target_user_id=?1) AND NOT EXISTS(SELECT 1 FROM archive_checkpoints WHERE target_user_id=?1) AND NOT EXISTS(SELECT 1 FROM archive_runs WHERE target_user_id=?1) AND NOT EXISTS(SELECT 1 FROM account_profiles WHERE target_user_id=?1)",[user])?;
-            }
-        } else {
+        } else if bound {
             tx.execute("UPDATE archive_runs SET full_scope=NULL,full_settings_json=NULL WHERE target_user_id=?1",[&id])?;
-            tx.execute("INSERT INTO account_profiles VALUES (?1,?2,?3) ON CONFLICT(screen_name) DO UPDATE SET settings_json=excluded.settings_json",params![n,if id.is_empty(){None}else{Some(&id)},serde_json::to_string(&settings).map_err(|_|invalid("无法保存账号选项"))?])?;
+            tx.execute("INSERT INTO account_profiles VALUES (?1,?2,?3) ON CONFLICT(screen_name) DO UPDATE SET settings_json=excluded.settings_json",params![n,Some(&id),serde_json::to_string(&settings).map_err(|_|invalid("无法保存账号选项"))?])?;
         }
         tx.commit()?;
         self.path_reservations = None;
         let mut orphaned = vec![];
         for entity in plan.entities.into_iter().filter(|e| e.remove) {
-            let _length = entity.length;
             match media_path(&self.root, &entity.relative) {
                 Ok(path) => {
-                    if let Err(e) = remove(&path) {
-                        if e.kind() != io::ErrorKind::NotFound {
-                            orphaned.push(entity.relative);
-                        }
+                    if let Err(e) = remove(&path)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        orphaned.push(entity.relative);
                     }
                 }
                 Err(_) => orphaned.push(entity.relative),

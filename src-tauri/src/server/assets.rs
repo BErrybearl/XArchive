@@ -36,25 +36,38 @@ pub(super) fn serve(
         );
     }
     let (name, mime, embedded) = match path {
-        "/" | "/index.html" => ("index.html", "text/html; charset=utf-8", EMBEDDED_HTML),
-        "/app.css" => ("app.css", "text/css; charset=utf-8", EMBEDDED_CSS),
-        "/app.js" => ("app.js", "text/javascript; charset=utf-8", EMBEDDED_JS),
+        "/" | "/index.html" => (
+            "index.html",
+            "text/html; charset=utf-8",
+            EMBEDDED_HTML.as_bytes(),
+        ),
+        "/app.css" => (
+            "app.css",
+            "text/css; charset=utf-8",
+            EMBEDDED_CSS.as_bytes(),
+        ),
+        "/app.js" => (
+            "app.js",
+            "text/javascript; charset=utf-8",
+            EMBEDDED_JS.as_bytes(),
+        ),
         _ => return None,
     };
-    let body = if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) {
+        // 开发期优先读取磁盘上的 WebUI，改动无需重新编译。
         let adjacent = env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.join("webui").join(name)));
-        fs::read(
+        let on_disk = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("webui")
                 .join(name),
         )
         .ok()
-        .or_else(|| adjacent.and_then(|path| fs::read(path).ok()))
-        .unwrap_or_else(|| embedded.as_bytes().to_vec())
-    } else {
-        embedded.as_bytes().to_vec()
-    };
-    Some(bytes(200, mime, body))
+        .or_else(|| adjacent.and_then(|path| fs::read(path).ok()));
+        if let Some(body) = on_disk {
+            return Some(bytes(200, mime, body));
+        }
+    }
+    Some(super::static_bytes(200, mime, embedded))
 }

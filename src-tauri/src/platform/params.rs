@@ -8,12 +8,33 @@ use std::{
     fs,
     io::{Read, Write},
     path::Path,
+    sync::LazyLock,
 };
 use tempfile::NamedTempFile;
 use url::Url;
 
 pub const OPERATIONS: [&str; 4] = ["Viewer", "UserByScreenName", "UserMedia", "UserTweets"];
 const MAX_PARAMS: u64 = 256 * 1024;
+
+// 脚本扫描会在一次发现流程里重复调用，正则只编译一次。
+static FORWARD_QUERY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:queryId|\"queryId\")\s*:\s*\"([A-Za-z0-9_-]+)\"\s*,\s*(?:operationName|\"operationName\")\s*:\s*\"(Viewer|UserByScreenName|UserMedia|UserTweets)\""#).expect("static regex")
+});
+static REVERSE_QUERY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:operationName|\"operationName\")\s*:\s*\"(Viewer|UserByScreenName|UserMedia|UserTweets)\"\s*,\s*(?:queryId|\"queryId\")\s*:\s*\"([A-Za-z0-9_-]+)\""#).expect("static regex")
+});
+static QUERY_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*,\s*(?:(?:\"operationType\"|operationType)\s*:\s*[\"'][^\"']*[\"']\s*,\s*)?(?:(?:\"metadata\"|metadata)\s*:\s*\{\s*)?"#).expect("static regex")
+});
+static SWITCHES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*(?:\"(featureSwitches|fieldToggles)\"|(featureSwitches|fieldToggles))\s*:\s*(\[[^\[\]]*\]|\{[^{}]*\})"#).expect("static regex")
+});
+static BEARER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^A-Za-z0-9])(AAAAA[A-Za-z0-9%]{40,})").expect("static regex")
+});
+static SCRIPT_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"https://abs\.twimg\.com/[^\s\"'<>]+\.js"#).expect("static regex")
+});
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,35 +202,29 @@ pub struct Discovery {
 
 impl Discovery {
     pub fn scan(&mut self, text: &str) {
-        let forward = Regex::new(r#"(?:queryId|\"queryId\")\s*:\s*\"([A-Za-z0-9_-]+)\"\s*,\s*(?:operationName|\"operationName\")\s*:\s*\"(Viewer|UserByScreenName|UserMedia|UserTweets)\""#).expect("static regex");
-        let reverse = Regex::new(r#"(?:operationName|\"operationName\")\s*:\s*\"(Viewer|UserByScreenName|UserMedia|UserTweets)\"\s*,\s*(?:queryId|\"queryId\")\s*:\s*\"([A-Za-z0-9_-]+)\""#).expect("static regex");
-        let prefix = Regex::new(r#"^\s*,\s*(?:(?:"operationType"|operationType)\s*:\s*["'][^"']*["']\s*,\s*)?(?:(?:"metadata"|metadata)\s*:\s*\{\s*)?"#).expect("static regex");
-        let switches = Regex::new(r#"^\s*(?:"(featureSwitches|fieldToggles)"|(featureSwitches|fieldToggles))\s*:\s*(\[[^\[\]]*\]|\{[^{}]*\})"#).expect("static regex");
-        for (pattern, id, op) in [(&forward, 1, 2), (&reverse, 2, 1)] {
+        for (pattern, id, op) in [(&*FORWARD_QUERY, 1, 2), (&*REVERSE_QUERY, 2, 1)] {
             for m in pattern.captures_iter(text) {
                 let registered = self.ids.entry(m[op].into()).or_insert_with(|| m[id].into());
                 if registered.as_str() != &m[id] {
                     continue;
                 }
                 let tail = &text[m.get(0).unwrap().end()..];
-                if let Some(prefix) = prefix.find(tail) {
-                    self.scan_switches(&m[op], &tail[prefix.end()..], &switches);
+                if let Some(prefix) = QUERY_SUFFIX.find(tail) {
+                    self.scan_switches(&m[op], &tail[prefix.end()..]);
                 }
             }
         }
         // Same heuristic as the preserved Python code, not proof of online validity.
-        let bearer =
-            Regex::new(r"(?:^|[^A-Za-z0-9])(AAAAA[A-Za-z0-9%]{40,})").expect("static regex");
         if self.bearer.is_none() {
-            self.bearer = bearer.captures(text).map(|m| m[1].to_owned());
+            self.bearer = BEARER.captures(text).map(|m| m[1].to_owned());
         }
     }
     pub fn complete(&self) -> bool {
         OPERATIONS.iter().all(|op| self.ids.contains_key(*op)) && self.bearer.is_some()
     }
 
-    fn scan_switches(&mut self, operation: &str, mut tail: &str, pattern: &Regex) {
-        while let Some(m) = pattern.captures(tail) {
+    fn scan_switches(&mut self, operation: &str, mut tail: &str) {
+        while let Some(m) = SWITCHES.captures(tail) {
             let kind = m.get(1).or_else(|| m.get(2)).unwrap().as_str();
             let (values, names) = if kind == "featureSwitches" {
                 (&mut self.features, &mut self.feature_names)
@@ -284,9 +299,8 @@ fn merge_switches(target: &mut Switches, values: Switches, names: SwitchNames) {
 }
 
 pub fn script_urls(html: &str) -> Vec<Url> {
-    let pattern = Regex::new(r#"https://abs\.twimg\.com/[^\s\"'<>]+\.js"#).expect("static regex");
     let mut urls = Vec::new();
-    for m in pattern.find_iter(html) {
+    for m in SCRIPT_URL.find_iter(html) {
         let Ok(url) = Url::parse(m.as_str()) else {
             continue;
         };

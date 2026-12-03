@@ -170,10 +170,10 @@ impl Preferences {
                 variants.len() - 1
             };
             m.url = variants[index].1.clone();
-            if let Ok(u) = url::Url::parse(&m.url) {
-                if let Some(f) = u.path_segments().and_then(|mut s| s.next_back()) {
-                    m.filename = f.into();
-                }
+            if let Ok(u) = url::Url::parse(&m.url)
+                && let Some(f) = u.path_segments().and_then(|mut s| s.next_back())
+            {
+                m.filename = f.into();
             }
         }
         m

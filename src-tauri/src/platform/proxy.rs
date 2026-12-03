@@ -154,18 +154,16 @@ impl ProxyPlan {
                 }
                 pattern = rest;
             }
-            if let Some((name, port)) = pattern.rsplit_once(':') {
-                // Bracketed IPv6 may have a port; unbracketed IPv6 is a host.
-                if (!pattern.contains('[') && pattern.matches(':').count() == 1)
-                    || name.ends_with(']')
-                {
-                    if let Ok(port) = port.parse::<u16>() {
-                        if destination.port_or_known_default() != Some(port) {
-                            return false;
-                        }
-                        pattern = name;
-                    }
+            // Bracketed IPv6 may have a port; unbracketed IPv6 is a host.
+            if let Some((name, port)) = pattern.rsplit_once(':')
+                && ((!pattern.contains('[') && pattern.matches(':').count() == 1)
+                    || name.ends_with(']'))
+                && let Ok(port) = port.parse::<u16>()
+            {
+                if destination.port_or_known_default() != Some(port) {
+                    return false;
                 }
+                pattern = name;
             }
             wildcard_matches(pattern.as_bytes(), host.as_bytes())
         })
@@ -401,7 +399,7 @@ fn read_system() -> Result<SystemValues> {
         if !read(name, RRF_RT_REG_SZ, buffer.as_mut_ptr().cast(), &mut bytes)? {
             return Ok(String::new());
         }
-        if bytes % 2 != 0 || bytes as usize > buffer.len() * 2 {
+        if !bytes.is_multiple_of(2) || bytes as usize > buffer.len() * 2 {
             return Err(failed());
         }
         buffer.truncate(bytes as usize / 2);

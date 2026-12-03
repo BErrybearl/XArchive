@@ -258,6 +258,9 @@ impl Store {
         check_path(&root.join(DATABASE))?;
         let connection =
             Connection::open_with_flags(root.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // 只读连接等写事务结束后再读取，避免瞬时占用被误判为失败。
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.execute_batch("PRAGMA query_only = ON;")?;
         validate_database(&connection)?;
         Ok(Self {
             root: root.to_owned(),
@@ -293,7 +296,10 @@ impl Store {
         }
         let mut connection = Connection::open(root.join(DATABASE))?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")?;
+        // WAL 让只读连接与写入并行；NORMAL 在 WAL 下仍然保证已提交事务不损坏。
+        connection.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+        )?;
         let table_count: i64 = connection.query_row(
             "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
             [],
@@ -349,6 +355,12 @@ impl Store {
             }
             transaction.commit()?;
         }
+        // 补齐删除与检索路径依赖的索引；IF NOT EXISTS 对已有库是幂等的。
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_media_sources_tweet_id ON media_sources(tweet_id);
+             CREATE INDEX IF NOT EXISTS idx_export_files_entity_id ON export_files(entity_id);
+             CREATE INDEX IF NOT EXISTS idx_archive_retries_tweet_id ON archive_retries(tweet_id);",
+        )?;
         let mut store = Self {
             root,
             connection,
@@ -365,7 +377,7 @@ impl Store {
         mut input: impl Read,
     ) -> Result<SaveResult> {
         validate_source(source)?;
-        self.recover_renames()?;
+        // Store::open 已完成重命名恢复，这里不再重复扫描日志。
         self.ensure_path_reservations()?;
         check_path(&self.root.join("temporary"))?;
         let mut staged = NamedTempFile::new_in(self.root.join("temporary"))?;
@@ -469,6 +481,8 @@ impl Store {
             source.text,
             source.published_at,
         )?;
+        let sequence = layout::source_sequence(&transaction, source)?;
+        let stored_sequence = i64::try_from(sequence).map_err(|_| invalid("媒体序号过大"))?;
 
         let reused = matching.is_some();
         let entity_id = if let Some(entity_id) = matching {
@@ -476,7 +490,6 @@ impl Store {
         } else {
             check_path(&self.root.join("media"))?;
             let ext = layout::detect_ext(staged.path(), source.original_url, source.mime_type)?;
-            let sequence = layout::source_sequence(&transaction, source)?;
             let relative_path = layout::available_path(
                 &self.root,
                 self.path_reservations
@@ -540,7 +553,7 @@ impl Store {
                 source.original_filename,
                 source.original_url,
                 source.media_type,
-                i64::try_from(layout::source_sequence(&transaction, source)?).map_err(|_|invalid("媒体序号过大"))?
+                stored_sequence
             ],
         )?;
         transaction.commit()?;
@@ -629,12 +642,10 @@ impl Store {
             ))
         })? {
             let (relative_path, length, digest) = row?;
-            let path = media_path(&self.root, &relative_path)?;
-            if !path.is_file() {
-                report.missing_files.push(relative_path.clone());
-            } else if path.metadata()?.len() != sql_unsigned(length)? || hash_file(&path)? != digest
-            {
-                report.changed_files.push(relative_path.clone());
+            match media_file_state(&self.root, &relative_path, length, &digest)? {
+                MediaFileState::Intact => {}
+                MediaFileState::Missing => report.missing_files.push(relative_path),
+                MediaFileState::Changed => report.changed_files.push(relative_path),
             }
         }
         report.untracked_files = self.untracked_media()?;
@@ -642,6 +653,44 @@ impl Store {
         report.temporary_files = fs::read_dir(self.root.join("temporary"))?.count();
         Ok(report)
     }
+}
+
+/// 索引记录与磁盘文件的一致性判定，整库核对与单账号核对共用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaFileState {
+    Intact,
+    Missing,
+    Changed,
+}
+
+pub(crate) fn media_file_state(
+    root: &Path,
+    relative: &str,
+    length: i64,
+    digest: &str,
+) -> Result<MediaFileState> {
+    let path = media_path(root, relative)?;
+    if !path.is_file() {
+        return Ok(MediaFileState::Missing);
+    }
+    if path.metadata()?.len() != sql_unsigned(length)? || hash_file(&path)? != digest {
+        return Ok(MediaFileState::Changed);
+    }
+    Ok(MediaFileState::Intact)
+}
+
+/// 原子替换一个配置或索引文件：临时文件落盘并同步后再改名。
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    check_path(path)?;
+    let parent = path.parent().ok_or_else(|| invalid("文件路径无效"))?;
+    let mut file = NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    check_path(path)?;
+    file.persist(path)
+        .map_err(|error| StorageError::Io(error.error))?
+        .sync_all()?;
+    Ok(())
 }
 
 fn write_tweet(

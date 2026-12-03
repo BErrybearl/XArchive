@@ -1,4 +1,4 @@
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 mod archive;
 mod auth;
@@ -17,7 +17,12 @@ struct StorageAccess(Mutex<()>);
 
 impl StorageAccess {
     fn try_acquire(&self) -> Result<MutexGuard<'_, ()>, String> {
-        self.0.try_lock().map_err(|_| "数据操作正在进行".into())
+        match self.0.try_lock() {
+            Ok(guard) => Ok(guard),
+            // 任务 panic 后锁会带毒，恢复锁比让数据操作永久不可用更安全。
+            Err(TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+            Err(TryLockError::WouldBlock) => Err("数据操作正在进行".into()),
+        }
     }
 }
 

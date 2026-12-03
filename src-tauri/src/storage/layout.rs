@@ -39,14 +39,22 @@ pub(super) fn current_layout(db: &Connection) -> Result<Layout> {
         _ => Err(invalid("存储结构设置无效")),
     }
 }
-pub(super) fn reserved_name(raw: &str) -> bool {
-    let base = raw.split('.').next().unwrap_or("").to_ascii_uppercase();
-    matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (base.starts_with("COM") || base.starts_with("LPT"))
-            && matches!(
-                &base[3..],
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
+/// Windows 保留设备名。两个分层（归档与导出）共用同一套判定。
+pub(crate) fn reserved_name(raw: &str) -> bool {
+    let base = raw
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((base.starts_with("COM") || base.starts_with("LPT"))
+        && matches!(
+            &base[3..],
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        ))
 }
 fn clean(raw: &str, max: usize) -> String {
     let mut result: String = raw
@@ -743,6 +751,32 @@ pub(crate) fn timestamp(db: &Connection, raw: &str) -> Result<Option<i64>> {
     Ok(Some(
         (midnight + time[0] * 3600 + time[1] * 60 + time[2]) as i64,
     ))
+}
+
+/// 同时取得排序时间与 UTC 日期，批量读取出入口只用一次查询。
+pub(crate) fn published_time(db: &Connection, raw: &str) -> Result<Option<(i64, String)>> {
+    if raw.len() >= 10
+        && raw.is_char_boundary(10)
+        && crate::archive::date_seconds(&raw[..10]).is_some()
+    {
+        // 一条语句同时得到秒数与 UTC 日期，避免每个来源两次往返。
+        let pair = db.query_row(
+            "SELECT CAST(strftime('%s',?1) AS INTEGER),
+                    strftime('%Y-%m-%d', CAST(strftime('%s',?1) AS INTEGER), 'unixepoch')",
+            [raw],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        return Ok(Some(pair));
+    }
+    let Some(seconds) = timestamp(db, raw)? else {
+        return Ok(None);
+    };
+    let date = db.query_row(
+        "SELECT strftime('%Y-%m-%d',?1,'unixepoch')",
+        [seconds],
+        |r| r.get(0),
+    )?;
+    Ok(Some((seconds, date)))
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -24,6 +24,11 @@ use tiny_http::{Header, Method, Request, Server};
 
 const PORTS: std::ops::RangeInclusive<u16> = 8765..=8864;
 const TICK: Duration = Duration::from_millis(150);
+const WORKERS: usize = 8;
+/// 队列空闲时等待用户操作的时长；入队、恢复等操作会立即唤醒。
+const QUEUE_IDLE: Duration = Duration::from_secs(2);
+/// 主循环检查退出信号的间隔，不再与请求线程共享短轮询。
+const SHUTDOWN_CHECK: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Options {
@@ -40,6 +45,10 @@ struct Directory {
 
 pub(crate) struct AppState {
     directory_lock: Mutex<Directory>,
+    /// 只读连接按数据目录复用；切换目录时清空。
+    read_store: Mutex<Option<(PathBuf, storage::Store)>>,
+    queue_signal: Mutex<()>,
+    queue_wake: Condvar,
     storage_lock: StorageAccess,
     pub(crate) archive: jobs::TaskStatus<archive::Progress>,
     queue: Mutex<archive::queue::ArchiveQueue>,
@@ -77,6 +86,9 @@ impl AppState {
                 lock,
                 root,
             }),
+            read_store: Mutex::new(None),
+            queue_signal: Mutex::new(()),
+            queue_wake: Condvar::new(),
             storage_lock: StorageAccess(Mutex::new(())),
             archive: Default::default(),
             queue: Default::default(),
@@ -122,11 +134,11 @@ impl AppState {
 
     fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::Release);
+        self.wake_queue();
         self.cancel_jobs();
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.pause(Some("本地服务正在退出".into()));
-            queue.clear_finished_and_queued();
-        }
+        let mut queue = lock_recover(&self.queue);
+        queue.pause(Some("本地服务正在退出".into()));
+        queue.clear_finished_and_queued();
     }
 
     fn cancel_jobs(&self) {
@@ -136,17 +148,42 @@ impl AppState {
         self.import.stop();
     }
 
-    fn read_store(&self) -> ApiResult<storage::Store> {
+    fn read_store(&self) -> ApiResult<ReadStore<'_>> {
         self.read_store_if_initialized()?
             .ok_or_else(|| ApiError::missing("数据目录尚未初始化"))
     }
 
-    fn read_store_if_initialized(&self) -> ApiResult<Option<storage::Store>> {
+    /// 媒体与查询请求共用同一个只读连接，避免每个请求重新打开并校验数据库。
+    fn read_store_if_initialized(&self) -> ApiResult<Option<ReadStore<'_>>> {
+        let cache = self.cached_read_store()?;
+        Ok(cache.is_some().then_some(ReadStore(cache)))
+    }
+
+    fn cached_read_store(&self) -> ApiResult<MutexGuard<'_, Option<(PathBuf, storage::Store)>>> {
         let root = self.root()?;
-        if !database_exists(&root)? {
-            return Ok(None);
+        let mut cache = lock(&self.read_store)?;
+        if let Some((cached, _)) = cache.as_ref()
+            && *cached == root
+        {
+            return Ok(cache);
         }
-        Ok(Some(storage::Store::open_readonly(&root)?))
+        *cache = if database_exists(&root)? {
+            let store = storage::Store::open_readonly(&root)?;
+            Some((root, store))
+        } else {
+            None
+        };
+        Ok(cache)
+    }
+
+    /// 入队、恢复或退出时唤醒队列调度，避免定时空转。
+    pub(crate) fn wake_queue(&self) {
+        self.queue_wake.notify_all();
+    }
+
+    fn wait_queue(&self, timeout: Duration) {
+        let guard = lock_recover(&self.queue_signal);
+        let _ = self.queue_wake.wait_timeout(guard, timeout);
     }
 
     fn with_store<T>(
@@ -200,21 +237,23 @@ impl AppState {
             marker,
             ..
         } = &mut *directory;
-        let status = directory_lock
+        let (status, new_marker) = directory_lock
             .switch(&root, || {
                 initialize_existing(&root)?;
                 let new_marker = Marker::write(&root, &instance)?;
+                // 先完成目标目录的状态校验，失败时保留原目录标记与路径。
                 let status = if self.explicit_data {
                     storage::status(&root)?
                 } else {
                     storage::select_location(&root)?
                 };
-                // 在释放原目录锁之前清理旧标记。
-                *marker = Some(new_marker);
-                Ok(status)
+                Ok((status, new_marker))
             })
             .map_err(ApiError::from)?;
+        // 校验通过后一次性更新标记与数据目录路径。
+        *marker = Some(new_marker);
         directory.root = root;
+        *lock(&self.read_store)? = None;
         *queue = Default::default();
         *lock(&self.platform_session)? = Default::default();
         lock(&self.login)?.retry_cleanup(&directory.root);
@@ -254,7 +293,14 @@ impl AppState {
                             state.cancel_jobs();
                         }
                         let _ = ready.send(Ok(initial));
-                        run(&state, &root);
+                        // 后台任务 panic 也要收尾，避免界面一直显示进行中。
+                        let panicked =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                run(&state, &root)
+                            }));
+                        if panicked.is_err() {
+                            state.reset_after_panic();
+                        }
                     }
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -270,14 +316,21 @@ impl AppState {
     }
 }
 
+/// 后台任务 panic 后锁会带毒；恢复内部状态比让服务永久不可用更安全。
+pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> ApiResult<MutexGuard<'_, T>> {
-    mutex
-        .lock()
-        .map_err(|_| ApiError::internal("本地服务状态暂不可用"))
+    Ok(lock_recover(mutex))
 }
 
 fn try_lock<'a, T>(mutex: &'a Mutex<T>, message: &str) -> ApiResult<MutexGuard<'a, T>> {
-    mutex.try_lock().map_err(|_| ApiError::conflict(message))
+    match mutex.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(ApiError::conflict(message)),
+    }
 }
 
 fn canonical_root(path: &Path) -> storage::Result<PathBuf> {
@@ -400,16 +453,16 @@ fn serve_bound(
 ) -> Result<(), String> {
     let result = thread::scope(|scope| {
         scope.spawn(|| state.schedule_queue());
-        for _ in 0..8 {
+        // 阻塞等待请求，不再让每个请求线程按短间隔空转唤醒。
+        for _ in 0..WORKERS {
             scope.spawn(|| {
                 let mut consecutive_errors = 0;
                 while !state.is_stopping() {
-                    match server.recv_timeout(TICK) {
-                        Ok(Some(request)) => {
+                    match server.recv() {
+                        Ok(request) => {
                             consecutive_errors = 0;
                             respond(request, &state);
                         }
-                        Ok(None) => consecutive_errors = 0,
                         Err(_) => {
                             consecutive_errors += 1;
                             if consecutive_errors >= 3 {
@@ -426,24 +479,33 @@ fn serve_bound(
                 state.shutdown();
                 break;
             }
-            thread::sleep(TICK);
+            thread::sleep(SHUTDOWN_CHECK);
+        }
+        // recv() 是阻塞的，退出时逐个唤醒等待中的请求线程。
+        for _ in 0..WORKERS {
+            server.unblock();
         }
         ready
     });
-    if let Ok(mut workers) = state.workers.lock() {
-        for worker in workers.drain(..) {
-            let _ = worker.join();
-        }
+    for worker in lock_recover(&state.workers).drain(..) {
+        let _ = worker.join();
     }
-    if let Ok(root) = state.root()
-        && let Ok(mut login) = state.login.lock()
-    {
-        let _ = login.cancel(&root);
+    if let Ok(root) = state.root() {
+        let _ = lock_recover(&state.login).cancel(&root);
     }
-    if let Ok(mut directory) = state.directory_lock.lock() {
-        directory.marker.take();
-    }
+    lock_recover(&state.directory_lock).marker.take();
     result
+}
+
+/// 持有缓存锁的只读句柄；同一时刻只有一个读请求使用连接（每次查询都是毫秒级）。
+struct ReadStore<'a>(MutexGuard<'a, Option<(PathBuf, storage::Store)>>);
+
+impl std::ops::Deref for ReadStore<'_> {
+    type Target = storage::Store;
+
+    fn deref(&self) -> &storage::Store {
+        &self.0.as_ref().expect("cached read store is initialized").1
+    }
 }
 
 type Response = tiny_http::Response<Box<dyn std::io::Read + Send>>;
@@ -457,6 +519,19 @@ fn bytes(status: u16, mime: &str, data: Vec<u8>) -> Response {
         .with_status_code(status)
         .with_header(header("Content-Type", mime))
         .boxed()
+}
+
+/// 内嵌静态资源直接借用常量字节，响应期间不复制整份文件。
+fn static_bytes(status: u16, mime: &str, data: &'static [u8]) -> Response {
+    tiny_http::Response::new(
+        tiny_http::StatusCode(status),
+        vec![header("Content-Type", mime)],
+        data,
+        Some(data.len()),
+        None,
+    )
+    .with_chunked_threshold(usize::MAX)
+    .boxed()
 }
 
 fn respond(mut request: Request, state: &Arc<AppState>) {

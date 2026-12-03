@@ -388,6 +388,7 @@ pub(super) fn dispatch(
             }
             let added = lock(&state.queue)?
                 .enqueue(accounts, input.mode.unwrap_or(archive::Mode::Incremental));
+            state.wake_queue();
             json(&added)
         }
         (Method::Post, "/api/queue/enqueue-all-incremental") => {
@@ -397,14 +398,18 @@ pub(super) fn dispatch(
                 .filter(|account| !account.user_id.is_empty())
                 .map(|account| account.screen_name)
                 .collect();
-            json(&lock(&state.queue)?.enqueue(accounts, archive::Mode::Incremental))
+            let added = lock(&state.queue)?.enqueue(accounts, archive::Mode::Incremental);
+            state.wake_queue();
+            json(&added)
         }
         (Method::Post, "/api/queue/pause") => {
             lock(&state.queue)?.pause(Some("手动暂停".into()));
+            state.wake_queue();
             ok()
         }
         (Method::Post, "/api/queue/resume") => {
             lock(&state.queue)?.resume();
+            state.wake_queue();
             ok()
         }
         (Method::Post, "/api/queue/clear") => {
@@ -493,6 +498,7 @@ pub(super) fn dispatch(
                 }
                 return Err(ApiError::missing("队列条目不存在"));
             }
+            state.wake_queue();
             ok()
         }
         (_, path) if path.starts_with("/api/accounts/") => account_route(
@@ -588,11 +594,11 @@ fn paged<T: Serialize>(
     state: &AppState,
     page: u32,
     page_size: u32,
-    query: impl FnOnce(storage::Store) -> storage::Result<storage::PagedResult<T>>,
+    query: impl FnOnce(&storage::Store) -> storage::Result<storage::PagedResult<T>>,
 ) -> ApiResult<Response> {
     let result = state
         .read_store_if_initialized()?
-        .map(query)
+        .map(|store| query(&store))
         .transpose()?
         .unwrap_or(storage::PagedResult {
             items: Vec::new(),

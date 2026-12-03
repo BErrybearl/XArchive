@@ -10,18 +10,19 @@ const mediaTypes = { image: '图片', video: '视频', gif: 'GIF', text: '纯文
 const scopes = { images: '图片', videos: '视频', gifs: 'GIF', text_tweets: '纯文字', all: '整个账号' };
 const modes = { full: '全量', incremental: '增量', retry: '重试' };
 const kinds = { archive: '归档', export: '导出', verify: '校验', layout: '整理', import: '导入' };
+// 服务端实际产生的终态：归档、导出、整理、导入的历史结果与队列条目状态。
 const outcomes = {
-  completed: '已完成', completed_with_issues: '已完成 · 有异常', success: '成功',
-  failed: '失败', error: '失败', incomplete: '未完成', stopped: '已停止',
-  cancelled: '已取消', rate_limit: '限流', rate_limited: '限流', running: '运行中',
-  pending: '等待中', queued: '等待中', waiting: '等待中', paused: '已暂停',
-  updated: '已更新', retried: '已重试', date_range: '已覆盖日期范围'
+  completed: '已完成', completed_with_issues: '已完成 · 有异常', updated: '已更新', retried: '已重试',
+  date_range: '已覆盖日期范围', incomplete: '未完成', stopped: '已停止', authentication: '认证失效，已停止',
+  rate_limit: '限流', rate_limited: '限流', cancelled: '已取消', failed: '失败',
+  running: '运行中', queued: '等待中'
 };
 
 const state = {
   route: 'overview', account: '', tab: 'archive', accounts: [],
   preferences: { theme: 'system', page_size: 50, gallery_page_size: 48, selected_account: null },
   ready: false, shutdown: false, jobs: {}, settings: new Map(), preferenceWrites: new Map(), confirmedPreferences: {},
+  libraryError: '',
   gallery: { account: '', media_type: 'all', q: '', date_start: '', date_end: '', sort: 'newest' },
   history: { account: '', kind: '' }, failures: new Map(), exportForms: new Map()
 };
@@ -37,6 +38,34 @@ const requestURL = (path, params) => path + '?' + new URLSearchParams(params);
 const errorText = error => typeof error === 'string' ? error : [error?.message, error?.suggestion].filter(Boolean).join(' ');
 const activeAccount = () => state.accounts.find(account => sameAccount(account.screen_name, state.account));
 
+let accountsRev = 0;
+const accountFilter = { revision: -1, query: null, matches: [] };
+
+// 账号列表只在读入时归一化一次名称，轮询时按（账号版本, 查询）复用过滤结果。
+function setAccounts(rows) {
+  state.accounts = list(rows).map(row => {
+    row.norm = handle(row.screen_name);
+    row.normDisplay = handle(row.display_name);
+    return row;
+  });
+  accountsRev += 1;
+  return state.accounts;
+}
+
+function filterAccounts(query) {
+  if (accountFilter.revision !== accountsRev) {
+    accountFilter.revision = accountsRev;
+    accountFilter.query = null;
+  }
+  if (accountFilter.query !== query) {
+    accountFilter.query = query;
+    accountFilter.matches = query
+      ? state.accounts.filter(row => row.norm.includes(query) || row.normDisplay.includes(query))
+      : state.accounts;
+  }
+  return accountFilter.matches;
+}
+
 function el(tag, className, ...children) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -45,6 +74,19 @@ function el(tag, className, ...children) {
     node.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
   return node;
+}
+
+// 同值短路：每 600ms 的轮询只改真正变化的属性，避免重复写 DOM 触发样式重算。
+function setText(node, value) {
+  if (node.textContent !== value) node.textContent = value;
+}
+
+function setDisabled(node, value) {
+  if (node.disabled !== value) node.disabled = value;
+}
+
+function setHidden(node, value) {
+  if (node.hidden !== value) node.hidden = value;
 }
 
 function icon(name) {
@@ -150,6 +192,11 @@ function notify(message, failed = false) {
   setTimeout(() => item.remove(), failed ? 8500 : 4200);
 }
 
+// 读取失败时的统一重试面板。
+function retryPane(error, retry) {
+  return el('div', 'stack', notice(errorText(error), true), el('div', 'actions', button('重试', retry)));
+}
+
 function bytes(value) {
   let size = Math.max(0, Number(value) || 0);
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
@@ -180,12 +227,20 @@ function checkResponse(value) {
 }
 
 async function api(path, { method = 'GET', body, signal } = {}) {
-  const options = { method, signal, credentials: 'same-origin', cache: 'no-store' };
+  // 调用方未自带信号时默认 30 秒超时，服务端持锁时按钮不会永久停在 disabled。
+  const timeout = !signal;
+  const options = { method, signal: signal ?? AbortSignal.timeout(30_000), credentials: 'same-origin', cache: 'no-store' };
   if (body !== undefined) {
     options.headers = { 'Content-Type': 'application/json' };
     options.body = JSON.stringify(body);
   }
-  const response = await fetch(path, options);
+  let response;
+  try {
+    response = await fetch(path, options);
+  } catch (error) {
+    if (timeout && error?.name === 'TimeoutError') throw new Error('本机服务 30 秒未响应，请稍后重试');
+    throw error;
+  }
   let value;
   try {
     value = await response.json();
@@ -271,6 +326,21 @@ function progressBar(value, max, label, active) {
   return bar;
 }
 
+// 归档、导出、整理、导入四个进度区共用同一套组装：标题、说明、进度条、补充内容、路径、错误。
+function progressPanel({ title, lead, value, max, label, active, extra = [], summary, paths = [], finishedAt, error, footer = [] }) {
+  return [
+    title && el('h3', '', title),
+    lead && el('p', 'help', lead),
+    progressBar(value, max, label, active),
+    ...extra,
+    summary && el('p', 'help', summary),
+    ...paths.filter(Boolean).map(text => el('p', 'path', text)),
+    finishedAt && el('p', 'help', '结束于 ' + dateTime(finishedAt)),
+    error && notice(errorText(error), true),
+    ...footer.filter(Boolean)
+  ].filter(Boolean);
+}
+
 function focusFragment(fragment) {
   const section = document.getElementById(fragment);
   if (section) {
@@ -334,47 +404,45 @@ function jobRunning(key) {
 }
 
 function queueItems(queue = state.jobs.queue) {
-  const rows = list(queue?.items ?? queue?.entries ?? queue?.pending);
-  const active = queue?.active_item ?? queue?.active ?? queue?.current;
-  return active && typeof active === 'object' && !rows.some(row => String(row.id) === String(active.id))
-    ? [{ ...active, status: active.status ?? 'running' }, ...rows] : rows;
+  return list(queue?.items);
 }
 
 function queueState(item) {
-  return item.status ?? item.state ?? 'queued';
+  return item.status;
 }
 
 function queueWaiting(item) {
-  return ['pending', 'queued', 'waiting', 'paused'].includes(queueState(item));
+  return queueState(item) === 'queued';
 }
 
 function waitingCount(queue = state.jobs.queue) {
-  const count = queue?.waiting_count ?? queue?.queued_count ?? queue?.pending_count;
-  return typeof count === 'number' ? count : queueItems(queue).filter(queueWaiting).length;
+  let count = 0;
+  for (const item of queueItems(queue)) if (queueWaiting(item)) count += 1;
+  return count;
 }
 
 function queueActive() {
   const queue = state.jobs.queue;
-  return Boolean(queue?.running || queue?.active_id || queueItems(queue).some(item => queueState(item) === 'running')
+  return Boolean(queue?.running || queueItems(queue).some(item => queueState(item) === 'running')
     || (!queue?.paused && waitingCount(queue)));
 }
 
 function accountName(value) {
-  const key = value?.screen_name ?? value?.target ?? value ?? '';
+  const key = value?.screen_name ?? value ?? '';
   if (typeof key !== 'string' && typeof key !== 'number') return '';
   return state.accounts.find(row => String(row.user_id) === String(key))?.screen_name ?? String(key).replace(/^@/, '');
 }
 
 function archiveAccountName(progress = state.jobs.archive) {
-  return accountName(progress?.target ?? progress?.account);
+  return accountName(progress?.target);
 }
 
 function queueAccount(item) {
-  return accountName(item.screen_name ?? item.account ?? item.account_name ?? item.target);
+  return accountName(item.screen_name);
 }
 
 function queueCooldown(queue = state.jobs.queue) {
-  const until = Number(queue?.cooldown_until ?? queue?.rate_limit_until ?? queue?.resume_at ?? queue?.reset_at);
+  const until = Number(queue?.cooldown_until);
   return Math.max(0, Math.ceil((until > 1e12 ? until / 1000 : until) - epoch())) || 0;
 }
 
@@ -446,35 +514,38 @@ function syncChrome() {
     });
   }
   const version = $('#version');
-  version.hidden = !state.program?.version;
-  version.textContent = state.program?.version ? 'v' + state.program.version : '';
-  $('#theme').disabled = !state.ready || state.shutdown;
-  $('#shutdown').disabled = !state.ready || state.shutdown;
-  if ($('#account-search').dataset.working !== 'true') $('#account-search').disabled = !state.ready;
-  if (!state.busyEnqueueAll) $('#enqueue-all').disabled = !state.ready || state.shutdown || state.accounts.length === 0;
+  const versionText = state.program?.version ? 'v' + state.program.version : '';
+  setHidden(version, !versionText);
+  setText(version, versionText);
+  const ready = state.ready && !state.shutdown;
+  setDisabled($('#theme'), !ready);
+  setDisabled($('#shutdown'), !ready);
+  const search = $('#account-search');
+  if (search.dataset.working !== 'true') setDisabled(search, !state.ready);
+  if (!state.busyEnqueueAll) setDisabled($('#enqueue-all'), !ready || state.accounts.length === 0);
   for (const link of $('#nav').children) {
     if (link.dataset.route === state.route) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
     if (link.dataset.route === 'queue') {
-      link.lastElementChild.textContent = number(count);
-      link.lastElementChild.hidden = !count;
+      const badge = link.lastElementChild;
+      setText(badge, number(count));
+      setHidden(badge, !count);
     }
   }
   const running = jobRunning('archive') ? archiveAccountName() : '';
   const items = queueItems();
   const queueStates = new Map(items.filter(item => queueWaiting(item) || queueState(item) === 'running')
     .map(item => [handle(queueAccount(item)), queueState(item) === 'running' ? 'active' : 'warn']));
-  const query = handle($('#account-search').value);
-  const matches = query ? state.accounts.filter(row =>
-    [row.screen_name, row.display_name].some(value => handle(value).includes(query))) : state.accounts;
+  const query = handle(search.value);
+  const matches = filterAccounts(query);
   if (query !== sidebarQuery) sidebarPage = 1;
   sidebarQuery = query;
   const pageSize = 100;
   sidebarPage = Math.min(sidebarPage, Math.max(1, Math.ceil(matches.length / pageSize)));
   const rows = matches.slice((sidebarPage - 1) * pageSize, sidebarPage * pageSize);
-  const tones = rows.map(row => sameAccount(running, row.screen_name) ? 'active' : queueStates.get(handle(row.screen_name)) || (row.pending ? 'bad' : ''));
+  const tones = rows.map(row => sameAccount(running, row.screen_name) ? 'active' : queueStates.get(row.norm) || (row.pending ? 'bad' : ''));
   const side = JSON.stringify([rows.map(row => [row.screen_name, row.display_name, row.media]), tones,
-    state.account, query, state.ready, sidebarPage, matches.length, state.accounts.length]);
+    state.account, query, state.ready, state.libraryError, sidebarPage, matches.length, state.accounts.length]);
   if (side === sidebarKey) return;
   sidebarKey = side;
   $('#account-count').textContent = number(state.accounts.length);
@@ -483,7 +554,7 @@ function syncChrome() {
     const name = row.screen_name;
     const label = { active: '运行中', warn: '排队中', bad: '待重试' }[tone];
     const item = button('', () => navigate('account', name, 'archive', { focus: true }), { cls: 'account-button' });
-    item.replaceChildren(...[el('span', 'avatar', String(row.display_name || name).slice(0, 2).toUpperCase()),
+    item.replaceChildren(...[el('span', 'avatar', [...String(row.display_name || name)].slice(0, 2).join('').toUpperCase()),
       el('span', 'account-label', el('strong', '', '@' + name), el('small', '', number(row.media) + ' 项媒体')),
       tone ? el('span', 'dot ' + tone) : null].filter(Boolean));
     item.title = [row.display_name, '@' + name, label].filter(Boolean).join(' · ');
@@ -493,7 +564,7 @@ function syncChrome() {
   });
   const accountList = $('#account-list');
   accountList.replaceChildren(...(buttons.length ? buttons : [el('p', 'empty compact',
-    query ? '回车添加新账号' : state.ready ? '在上方输入 @账号名' : '等待连接…')]));
+    query ? '回车添加新账号' : state.libraryError ? '账号列表读取失败' : state.ready ? '在上方输入 @账号名' : '等待连接…')]));
   if (matches.length > pageSize) accountList.append(pager(sidebarPage, matches.length, pageSize, page => {
     sidebarPage = page;
     syncChrome();
@@ -506,10 +577,13 @@ async function refreshLibrary() {
   const results = await Promise.allSettled([api('/api/storage'), api('/api/accounts')]);
   if (version !== libraryRequest || state.shutdown) return;
   if (results[0].status === 'fulfilled') acceptStorage(results[0].value);
-  if (results[1].status === 'fulfilled') state.accounts = list(results[1].value);
+  if (results[1].status === 'fulfilled') setAccounts(results[1].value);
+  // 读取失败时保留错误态，避免侧栏静默留空。
+  state.libraryError = results[1].status === 'fulfilled' ? '' : errorText(results[1].reason);
   syncChrome();
   refreshLibraryView();
-  for (const result of results) if (result.status === 'rejected') notify(errorText(result.reason), true);
+  const failure = results.find(result => result.status === 'rejected');
+  if (failure) throw new Error(errorText(failure.reason));
 }
 let libraryRequest = 0;
 
@@ -592,7 +666,7 @@ async function pollJobs() {
     updateJobView();
     trackCooldown();
     if (refresh) {
-      void refreshLibrary();
+      void refreshLibrary().catch(error => notify(errorText(error), true));
       view.querySelector('#account-data-table')?.reload?.();
     }
   } finally {
@@ -631,8 +705,8 @@ function updateLocks() {
   for (const control of document.querySelectorAll('[data-lock]')) {
     if (control.dataset.working === 'true') continue;
     const kind = control.dataset.lock;
-    control.disabled = state.shutdown || control.dataset.unavailable === 'true' ||
-      (kind === 'local' && localLocked) || (kind === 'archive' && active);
+    setDisabled(control, state.shutdown || control.dataset.unavailable === 'true' ||
+      (kind === 'local' && localLocked) || (kind === 'archive' && active));
   }
 }
 
@@ -700,10 +774,10 @@ function renderQueue() {
   panel.id = 'queue-state';
   panel.update = () => {
     const snapshot = state.jobs.queue;
-    status.textContent = queueLabel();
-    toggle.firstElementChild.textContent = snapshot?.paused ? '继续队列' : '暂停队列';
-    if (toggle.dataset.working !== 'true') toggle.disabled = !snapshot;
-    if (clear.dataset.working !== 'true') clear.disabled = !snapshot || !waitingCount();
+    setText(status, queueLabel());
+    setText(toggle.firstElementChild, snapshot?.paused ? '继续队列' : '暂停队列');
+    if (toggle.dataset.working !== 'true') setDisabled(toggle, !snapshot);
+    if (clear.dataset.working !== 'true') setDisabled(clear, !snapshot || !waitingCount());
     const items = queueItems();
     const pageSize = 50;
     page = Math.min(page, Math.max(1, Math.ceil(items.length / pageSize)));
@@ -740,6 +814,7 @@ function pagedResults(result, prefKey, fetchPage, render, rowLabel) {
   let request;
   let searchTimer;
   const size = () => Number(state.preferences[prefKey]) || (prefKey === 'gallery_page_size' ? 48 : 50);
+  const lastPageOf = (total, pageSize) => Math.max(1, Math.ceil((Number(total) || 0) / pageSize));
   const load = async () => {
     clearTimeout(searchTimer);
     request?.abort();
@@ -749,21 +824,23 @@ function pagedResults(result, prefKey, fetchPage, render, rowLabel) {
     result.setAttribute('aria-busy', 'true');
     if (!result.childElementCount) result.append(el('p', 'empty', '正在读取…'));
     try {
-      const data = await fetchPage(page, pageSize, controller.signal);
+      let data = await fetchPage(page, pageSize, controller.signal);
       if (controller.signal.aborted) return;
-      const total = Number(data.total) || 0;
+      const requested = Number(data.page) || page;
       const resolvedSize = Number(data.page_size) || pageSize;
-      const lastPage = Math.max(1, Math.ceil(total / resolvedSize));
-      page = Number(data.page) || page;
-      if (page > lastPage) {
-        page = lastPage;
-        return void load();
-      }
-      result.replaceChildren(render(list(data.items).slice(0, pageSize)),
-        pager(page, total, resolvedSize, target => { page = target; void load(); }, rowLabel));
+      // 总数在两次请求之间变少时直接收敛到最后一页并补取一次，不递归重试。
+      if (requested > lastPageOf(data.total, resolvedSize)) {
+        page = lastPageOf(data.total, resolvedSize);
+        data = await fetchPage(page, resolvedSize, controller.signal);
+        if (controller.signal.aborted) return;
+      } else page = requested;
+      const total = Number(data.total) || 0;
+      const usedSize = Number(data.page_size) || resolvedSize;
+      page = Math.min(page, lastPageOf(total, usedSize));
+      result.replaceChildren(render(list(data.items).slice(0, usedSize)),
+        pager(page, total, usedSize, target => { page = target; void load(); }, rowLabel));
     } catch (error) {
-      if (!controller.signal.aborted) result.replaceChildren(el('div', 'stack',
-        notice(errorText(error), true), el('div', 'actions', button('重试', load))));
+      if (!controller.signal.aborted) result.replaceChildren(retryPane(error, load));
     } finally {
       if (request === controller) result.removeAttribute('aria-busy');
     }
@@ -806,21 +883,18 @@ function accountOptions() {
   return choices;
 }
 
+// 字段与服务端 MediaItemRow 一一对应，不再做无语义的兼容回退。
 function mediaInfo(row) {
-  const tweet = row.tweet ?? {};
-  const author = row.author ?? tweet.author ?? tweet.user;
-  const kind = row.media_type ?? row.kind ?? row.media?.media_type ?? row.media?.kind ?? 'text';
   return {
-    id: row.entity_id ?? row.media?.entity_id,
-    kind: kind === 'animated_gif' ? 'gif' : kind,
-    mime: row.mime_type ?? row.media?.mime_type,
-    text: row.tweet_text ?? row.full_text ?? tweet.full_text ?? tweet.text ?? row.text ?? row.summary ?? '',
-    account: accountName(row.screen_name ?? row.account_screen_name ?? row.account ?? row.account_name ?? row.target_screen_name),
-    author: accountName(row.author_screen_name ?? author ?? row.screen_name),
-    displayName: row.author_display_name ?? author?.display_name,
-    date: row.created_at ?? row.tweet_created_at ?? row.published_at ?? tweet.created_at ?? tweet.published_at,
-    tweetId: row.tweet_id ?? tweet.tweet_id ?? tweet.id,
-    url: row.tweet_url ?? row.url ?? tweet.url
+    id: row.entity_id,
+    kind: row.media_type,
+    mime: row.mime_type,
+    text: row.tweet_text,
+    account: accountName(row.target_screen_name),
+    author: accountName(row.author_screen_name),
+    displayName: row.author_display_name,
+    date: row.published_at,
+    tweetId: row.tweet_id
   };
 }
 
@@ -829,12 +903,6 @@ function mediaURL(id) {
 }
 
 function originalTweet(item) {
-  if (item.url) {
-    try {
-      const url = new URL(item.url);
-      if (url.protocol === 'https:' && ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com'].includes(url.hostname)) return url.href;
-    } catch { /* 使用已归档推文 ID 构造链接。 */ }
-  }
   if (!/^\d+$/.test(String(item.tweetId))) return null;
   const author = item.author || item.account;
   return 'https://x.com/' + (/^[\w]{1,15}$/.test(author) ? author + '/status/' : 'i/web/status/') + item.tweetId;
@@ -974,14 +1042,10 @@ function renderHistory() {
   const reload = pagedResults(result, 'page_size', (page, page_size, signal) =>
     api(requestURL('/api/history', { ...filters, page, page_size }), { signal }), items =>
     makeTable(columns, items.map(item => {
-      const kind = item.kind ?? item.run_type;
-      const outcome = item.outcome ?? item.result ?? item.status;
-      const account = accountName(item.screen_name ?? item.account ?? item.target);
-      const elapsed = item.duration_secs ?? item.duration_seconds ?? item.elapsed ?? item.duration ??
-        (item.duration_ms != null ? item.duration_ms / 1000 : item.finished_at && item.started_at ? item.finished_at - item.started_at : null);
-      return [dateTime(item.started_at ?? item.finished_at ?? item.created_at ?? item.time), account ? '@' + account : '—',
-        kinds[kind] ?? kind, modes[item.mode] ?? item.mode, outcomes[outcome] ?? outcome,
-        number(item.added ?? item.copied), number(item.reused), number(item.failed), elapsed == null ? '—' : duration(elapsed),
+      const account = accountName(item.screen_name);
+      return [dateTime(item.started_at), account ? '@' + account : '—',
+        kinds[item.kind] ?? item.kind, modes[item.mode] ?? item.mode, outcomes[item.outcome] ?? item.outcome,
+        number(item.added), number(item.reused), number(item.failed), duration(item.finished_at - item.started_at),
         el('td', 'wrap', item.summary ?? '—')];
     }), '当前筛选没有运行记录。'), '条');
   view.replaceChildren(heading('运行历史', '查看归档、导出、整理与导入的执行结果。'),
@@ -1158,11 +1222,23 @@ function makeLogs() {
     render();
   }, { cls: 'text-button' });
   function syncControls() {
-    toggle.firstElementChild.textContent = paused ? '继续自动滚动' : '暂停自动滚动';
-    latest.hidden = !paused;
+    setText(toggle.firstElementChild, paused ? '继续自动滚动' : '暂停自动滚动');
+    setHidden(latest, !paused);
+  }
+
+  // 滚底合成到下一帧，且只在用户原本就在底部时自动跟随，避免打断上翻阅读。
+  let scrollQueued = false;
+  function scrollToLatest() {
+    if (scrollQueued) return;
+    scrollQueued = true;
+    requestAnimationFrame(() => {
+      scrollQueued = false;
+      area.scrollTop = area.scrollHeight;
+    });
   }
 
   function render() {
+    const atBottom = area.scrollHeight - area.scrollTop - area.clientHeight < 24;
     let overlap = Math.min(current.length, incoming.length);
     while (overlap && !incoming.slice(0, overlap).every((line, index) => current[current.length - overlap + index] === line)) overlap -= 1;
     const changed = overlap !== current.length || overlap !== incoming.length;
@@ -1170,7 +1246,7 @@ function makeLogs() {
     for (const line of incoming.slice(overlap)) area.append(el('div', 'log-line', line));
     if (!incoming.length) area.replaceChildren(el('p', 'help', '任务开始后显示日志。'));
     current = incoming;
-    if (changed || !paused) area.scrollTop = area.scrollHeight;
+    if (!paused || changed && atBottom) scrollToLatest();
   }
 
   const panel = details('任务日志', el('div', 'stack', el('div', 'actions', toggle, latest), area));
@@ -1203,11 +1279,11 @@ function archiveProgress(account) {
     const latest = state.jobs.archive;
     const progress = sameAccount(archiveAccountName(latest), account) ? latest : null;
     const archived = activeAccount();
-    stop.hidden = !progress?.running;
-    status.textContent = progress?.running ? '归档进行中' : '归档进度';
+    setHidden(stop, !progress?.running);
+    setText(status, progress?.running ? '归档进行中' : '归档进度');
     if (progress) {
       const elapsed = progress.started_at ? Math.max(0, (progress.finished_at || epoch()) - progress.started_at) : 0;
-      const completed = !progress.running && ['completed', 'completed_with_issues', 'success', 'updated', 'retried', 'date_range'].includes(progress.outcome);
+      const completed = !progress.running && ['completed', 'updated', 'retried', 'date_range'].includes(progress.outcome);
       const done = completed ? 1 : progress.page_item ?? 0;
       const total = completed ? 1 : progress.page_total ?? 0;
       const stats = [
@@ -1220,10 +1296,8 @@ function archiveProgress(account) {
         : progress.summary || progress.stage || outcomes[progress.outcome] || '归档已结束';
       const failure = errorText(progress.error);
       if (displaySignature(body, [stats, message, failure, done, total, progress.running, progress.finished_at])) {
-        body.replaceChildren(progressBar(done, total, '当前归档页进度', progress.running), metrics(stats),
-          el('p', 'help', message),
-          ...(progress.finished_at ? [el('p', 'help', '结束于 ' + dateTime(progress.finished_at))] : []),
-          ...(failure ? [notice(failure, true)] : []));
+        body.replaceChildren(...progressPanel({ value: done, max: total, label: '当前归档页进度', active: progress.running,
+          extra: [metrics(stats)], summary: message, finishedAt: progress.finished_at, error: failure }));
       }
       logs.update(progress.logs);
     } else {
@@ -1246,7 +1320,7 @@ function archivePanel(account) {
       form.replaceChildren(...archiveForm(account, settings));
       updateLocks();
     } catch (error) {
-      if (form.isConnected) form.replaceChildren(notice(errorText(error), true), el('div', 'actions', button('重试', load)));
+      if (form.isConnected) form.replaceChildren(retryPane(error, load));
     }
   };
   void load();
@@ -1260,13 +1334,9 @@ function failuresPanel(account) {
   const result = el('div', 'results');
   const reload = pagedResults(result, 'page_size', (page, page_size, signal) =>
     api(requestURL(pathFor(account, 'failures'), { status: filters.status, page, page_size }), { signal }),
-  items => makeTable(['推文 ID', '类型', '状态', '尝试次数', '失败原因'], items.map(item => {
-    const status = item.terminal != null ? (item.terminal ? 'failed' : 'pending') : item.status;
-    const kind = item.kind ?? item.media_type;
-    return [item.tweet_id, mediaTypes[kind] ?? kind,
-      status === 'failed' ? '已达上限' : status === 'pending' ? '待重试' : status ?? '—',
-      number(item.attempts), el('td', 'wrap', item.reason || errorText(item.error) || '—')];
-  }), '当前筛选没有失败项。'), '条');
+  items => makeTable(['推文 ID', '类型', '状态', '尝试次数', '失败原因'], items.map(item =>
+    [item.tweet_id, mediaTypes[item.kind] ?? item.kind, item.terminal ? '已达上限' : '待重试',
+      number(item.attempts), el('td', 'wrap', item.reason || '—')]), '当前筛选没有失败项。'), '条');
   reload();
   return el('section', 'panel stack',
     el('div', 'between', el('h2', '', '失败与待重试'),
@@ -1356,8 +1426,7 @@ function dataPanel(account) {
       '此账号尚无归档数据。'));
       updateLocks();
     } catch (error) {
-      if (table.isConnected && revision === request) table.replaceChildren(notice(errorText(error), true),
-        el('div', 'actions', button('重试', table.reload)));
+      if (table.isConnected && revision === request) table.replaceChildren(retryPane(error, table.reload));
     }
   };
   void table.reload();
@@ -1393,13 +1462,27 @@ function getExportForm(account) {
 }
 
 let exportDirectoryRequest;
-async function ensureExportDirectory() {
-  if ('exportDirectory' in state) return state.exportDirectory;
+let exportDirectoryVersion = 0;
+
+function ensureExportDirectory() {
+  if ('exportDirectory' in state) return Promise.resolve(state.exportDirectory);
   if (!exportDirectoryRequest) {
-    exportDirectoryRequest = api('/api/export/directory').then(result => (state.exportDirectory = result.directory))
-      .finally(() => { exportDirectoryRequest = null; });
+    const version = exportDirectoryVersion;
+    const request = api('/api/export/directory').then(result => {
+      if (version === exportDirectoryVersion) state.exportDirectory = result.directory;
+    }).finally(() => { if (exportDirectoryRequest === request) exportDirectoryRequest = null; });
+    exportDirectoryRequest = request;
   }
-  return exportDirectoryRequest;
+  return exportDirectoryRequest.then(() => state.exportDirectory);
+}
+
+// 切换数据目录后丢弃旧的导出目录与表单，防止继续导出到上一个目录。
+function resetExportState() {
+  delete state.exportDirectory;
+  exportDirectoryRequest = null;
+  exportDirectoryVersion += 1;
+  state.exportForms.clear();
+  delete state.networkTarget;
 }
 
 function openExportDirectory(directory) {
@@ -1455,9 +1538,9 @@ function exportPanel(account = '') {
     const visible = current && (current.account ? sameAccount(accountName(current.account), account) : !account);
     chosen.textContent = state.exportDirectory || '尚未选择输出目录';
     start.dataset.unavailable = String(!state.exportDirectory);
-    start.hidden = Boolean(visible && current.running);
-    open.hidden = !state.exportDirectory;
-    stop.hidden = !visible || !current.running;
+    setHidden(start, Boolean(visible && current.running));
+    setHidden(open, !state.exportDirectory);
+    setHidden(stop, !visible || !current.running);
     updateLocks();
     if (!visible) {
       if (displaySignature(progressBody, [false, current?.running])) {
@@ -1477,15 +1560,13 @@ function exportPanel(account = '') {
     const warnings = issueList('保留或跳过的文件', issues, issue =>
       el('div', 'stack separator', el('p', 'help', (issue.account ? '@' + accountName(issue.account) + ' · ' : '') + (issue.message || issue.reason)),
         el('p', 'path', issue.path)));
-    progressBody.replaceChildren(...[
-      el('h3', '', current.stage || (current.running ? '导出中' : '导出结果')),
-      progressBar(current.done, current.total, '导出进度', current.running),
-      el('p', 'help', '已处理 ' + number(current.done) + ' / ' + number(current.total) + ' · 导出 ' + number(current.copied) +
-        ' · 跳过 ' + number(current.skipped) + ' · 已复制 ' + bytes(current.bytes) + ' · 已核对 ' + bytes(current.checked_bytes)),
-      current.current_item && el('p', 'path', current.current_item),
-      current.finished_at && el('p', 'help', '结束于 ' + dateTime(current.finished_at)),
-      current.error && notice(errorText(current.error), true), folders, warnings
-    ].filter(Boolean));
+    progressBody.replaceChildren(...progressPanel({
+      title: current.stage || (current.running ? '导出中' : '导出结果'),
+      value: current.done, max: current.total, label: '导出进度', active: current.running,
+      summary: '已处理 ' + number(current.done) + ' / ' + number(current.total) + ' · 导出 ' + number(current.copied) +
+        ' · 跳过 ' + number(current.skipped) + ' · 已复制 ' + bytes(current.bytes) + ' · 已核对 ' + bytes(current.checked_bytes),
+      paths: [current.current_item], finishedAt: current.finished_at, error: current.error, footer: [folders, warnings]
+    }));
   };
   progress.append(el('div', 'actions', start, stop, open), progressBody);
   content.append(chosen, el('div', 'actions', choose), formatOptions, exportHelp, feedback, progress);
@@ -1512,13 +1593,20 @@ async function changeStorage(path) {
   if (!chosen) return;
   acceptStorage(chosen);
   state.settings.clear();
-  state.accounts = [];
+  setAccounts([]);
   state.gallery.account = '';
   state.history.account = '';
   state.failures.clear();
   state.jobs = {};
+  resetExportState();
   for (const key of Object.keys(endpoints)) jobRevisions.set(key, (jobRevisions.get(key) || 0) + 1);
-  await Promise.all([refreshLibrary(), refreshConnection(), reloadPreferences().catch(error => notify(errorText(error), true))]);
+  await Promise.all([
+    refreshLibrary().catch(error => notify(errorText(error), true)),
+    refreshConnection(),
+    reloadPreferences().catch(error => notify(errorText(error), true))
+  ]);
+  // 新目录的导出位置要重新读取，避免新面板沿用旧目录。
+  void ensureExportDirectory().catch(error => notify(errorText(error), true));
   navigate('overview', '', 'archive', { fragment: 'overview-storage' });
   refreshSoon();
   notify('已切换数据目录');
@@ -1588,15 +1676,15 @@ function overviewStorage() {
   status.update = () => {
     const current = state.jobs.layout;
     const visible = Boolean(current?.running || current?.stage || current?.error);
-    status.hidden = !visible;
-    stop.hidden = !current?.running;
+    setHidden(status, !visible);
+    setHidden(stop, !current?.running);
     if (visible && displaySignature(layoutInfo, current)) {
-      layoutInfo.replaceChildren(...[
-        el('h3', '', current.stage || '整理存储结构'), progressBar(current.done, current.total, '整理进度', current.running),
-        el('p', 'help', '已处理 ' + number(current.done) + ' / ' + number(current.total) + ' · 已移动 ' + number(current.renamed)),
-        current.current && el('p', 'path', current.current), current.backup && el('p', 'path', '索引备份  ' + current.backup),
-        current.error && notice(errorText(current.error), true)
-      ].filter(Boolean));
+      layoutInfo.replaceChildren(...progressPanel({
+        title: current.stage || '整理存储结构',
+        value: current.done, max: current.total, label: '整理进度', active: current.running,
+        summary: '已处理 ' + number(current.done) + ' / ' + number(current.total) + ' · 已移动 ' + number(current.renamed),
+        paths: [current.current, current.backup && '索引备份  ' + current.backup], error: current.error
+      }));
     }
     updateButtons();
   };
@@ -1885,11 +1973,11 @@ function openLegacy() {
     choose.hidden = running;
     stop.hidden = !progress?.running;
     if (displaySignature(summary, [running, progress?.stage, progress?.done, progress?.total])) {
-      summary.replaceChildren(...(running ? [
-        el('p', 'help', (progress?.running ? progress.stage || '正在导入旧库…' : '正在启动导入…') +
-          ' · ' + number(progress?.done) + ' / ' + number(progress?.total)),
-        progressBar(progress?.done, progress?.total, '旧库导入进度', true)
-      ] : []));
+      summary.replaceChildren(...(running ? progressPanel({
+        lead: (progress?.running ? progress.stage || '正在导入旧库…' : '正在启动导入…') +
+          ' · ' + number(progress?.done) + ' / ' + number(progress?.total),
+        value: progress?.done, max: progress?.total, label: '旧库导入进度', active: true
+      }) : []));
     }
     const value = current?.report;
     if (value !== report.lastReport && displaySignature(report, value ?? null)) report.replaceChildren(...renderReport(value));
@@ -1959,7 +2047,7 @@ function openAbout() {
       contents.scrollTop = 0;
       status.replaceChildren();
     } catch (error) {
-      status.replaceChildren(notice(errorText(error), true), el('div', 'actions', button('重试', () => load(section))));
+      status.replaceChildren(retryPane(error, () => load(section)));
     } finally {
       loading = false;
       updateList();
@@ -2001,8 +2089,8 @@ function accountSearch(event) {
   const control = $('#account-search');
   const query = handle(control.value);
   if (!query || !state.ready || state.shutdown) return;
-  const exact = state.accounts.find(row => handle(row.screen_name) === query);
-  const matches = state.accounts.filter(row => handle(row.screen_name).includes(query) || handle(row.display_name).includes(query));
+  const exact = state.accounts.find(row => row.norm === query);
+  const matches = filterAccounts(query);
   const found = exact ?? (!control.value.trim().startsWith('@') && matches.length ? matches[0] : null);
   if (found) {
     navigate('account', found.screen_name, 'archive', { focus: true });
@@ -2017,7 +2105,7 @@ function accountSearch(event) {
     const name = accountName(settings.target) || query;
     settingsRecord(name).value = settings;
     control.value = '';
-    if (!state.accounts.some(row => sameAccount(row.screen_name, name))) state.accounts.push({ screen_name: name });
+    if (!state.accounts.some(row => sameAccount(row.screen_name, name))) setAccounts([...state.accounts, { screen_name: name }]);
     navigate('account', name, 'archive', { focus: true });
     await refreshLibrary();
     notify('已添加 @' + name);
@@ -2033,7 +2121,9 @@ async function boot() {
     return;
   }
   const results = await Promise.allSettled([reloadPreferences(), refreshLibrary(), refreshConnection()]);
-  for (const result of results) if (result.status === 'rejected' && state.storage?.initialized) notify(errorText(result.reason), true);
+  // 登录接口自行提示失败，这里补偏好与归档库读取的失败提示。
+  if (results[0].status === 'rejected' && state.storage?.initialized) notify(errorText(results[0].reason), true);
+  if (results[1].status === 'rejected') notify(errorText(results[1].reason), true);
   state.ready = true;
   const last = state.accounts.find(row => sameAccount(row.screen_name, state.preferences.selected_account));
   if (last) navigate('account', last.screen_name, 'archive', { persist: false });

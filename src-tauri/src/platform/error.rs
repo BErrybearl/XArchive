@@ -11,6 +11,8 @@ pub enum Category {
     InvalidTarget,
     TargetUnavailable,
     LocalState,
+    // 完整保留错误分类：WebUI 按 busy 展示“当前操作未结束”。
+    #[allow(dead_code)]
     Busy,
 }
 

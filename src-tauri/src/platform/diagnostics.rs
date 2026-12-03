@@ -48,12 +48,6 @@ impl Default for DiagnosticReport {
     }
 }
 impl DiagnosticReport {
-    pub fn failure(error: PlatformError) -> Self {
-        Self {
-            error: Some(error),
-            ..Self::default()
-        }
-    }
     fn pass(&mut self, i: usize, detail: impl Into<String>) {
         self.items[i].status = "通过".into();
         self.items[i].detail = detail.into();

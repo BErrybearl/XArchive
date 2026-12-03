@@ -137,10 +137,10 @@ pub(crate) fn start_export(state: &Arc<AppState>, options: Options) -> ApiResult
             entry.summary = progress
                 .error
                 .clone()
-                .or_else(|| progress.logs.last().cloned())
+                .or_else(|| progress.logs.back().cloned())
                 .unwrap_or_else(|| progress.stage.clone());
             if let Err(error) = record_history(root, entry) {
-                progress.logs.push(error);
+                progress.logs.push_back(error);
             }
             state.export.update(progress);
         }))

@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::layout::timestamp;
+use crate::storage::layout::published_time;
 use std::collections::HashMap;
 
 pub(super) struct Entity {
@@ -29,6 +29,8 @@ pub(super) fn load_entities(store: &Store, account: &str) -> Result<Vec<Entity>>
         .enumerate()
         .map(|(i, e)| (e.id, i))
         .collect();
+    // 同一推文时间会在多个来源重复出现，解析结果按原文缓存，不重复发 SQL。
+    let mut times: HashMap<String, Option<(i64, String)>> = HashMap::new();
     let mut q=store.connection().prepare("SELECT s.entity_id,s.tweet_id,t.author_user_id,u.screen_name,t.published_at,t.text,s.original_filename,s.original_url,s.media_type,
         coalesce(nullif(s.sequence,0),row_number() OVER (PARTITION BY s.target_user_id,s.tweet_id ORDER BY s.source_id))
         FROM media_sources s JOIN tweets t ON t.tweet_id=s.tweet_id JOIN users u ON u.user_id=t.author_user_id
@@ -52,14 +54,18 @@ pub(super) fn load_entities(store: &Store, account: &str) -> Result<Vec<Entity>>
         ))
     })? {
         let (id, mut source) = row?;
-        if let Some(raw) = &source.published_at {
-            source.sort_time = timestamp(store.connection(), raw)?;
-            if let Some(t) = source.sort_time {
-                source.date = store.connection().query_row(
-                    "SELECT strftime('%Y-%m-%d',?1,'unixepoch')",
-                    [t],
-                    |r| r.get(0),
-                )?;
+        if let Some(raw) = source.published_at.clone() {
+            let parsed = match times.get(&raw) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let parsed = published_time(store.connection(), &raw)?;
+                    times.insert(raw, parsed.clone());
+                    parsed
+                }
+            };
+            if let Some((seconds, date)) = parsed {
+                source.sort_time = Some(seconds);
+                source.date = Some(date);
             }
         }
         let position = *entity_positions

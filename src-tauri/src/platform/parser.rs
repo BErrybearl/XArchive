@@ -124,11 +124,11 @@ pub fn best_mp4(media: &Value) -> Option<&str> {
 
 fn unwrap_tweet(mut result: &Value) -> &Value {
     for _ in 0..8 {
-        if result.get("__typename").and_then(Value::as_str) == Some("TweetWithVisibilityResults") {
-            if let Some(tweet) = result.get("tweet") {
-                result = tweet;
-                continue;
-            }
+        if result.get("__typename").and_then(Value::as_str) == Some("TweetWithVisibilityResults")
+            && let Some(tweet) = result.get("tweet")
+        {
+            result = tweet;
+            continue;
         }
         break;
     }
@@ -224,14 +224,8 @@ fn item(content: &Value, stats: &mut MediaStats, seen: &mut HashSet<String>) -> 
         for entry in list {
             match entry.get("type").and_then(Value::as_str) {
                 Some("photo") => stats.images += 1,
-                Some("video") => {
-                    let _selected = best_mp4(entry);
-                    stats.videos += 1;
-                }
-                Some("animated_gif") => {
-                    let _selected = best_mp4(entry);
-                    stats.gifs += 1;
-                }
+                Some("video") => stats.videos += 1,
+                Some("animated_gif") => stats.gifs += 1,
                 _ => return Err(PlatformError::interface()),
             }
         }
@@ -325,6 +319,8 @@ pub struct ArchivePage {
     pub tweets: Vec<ArchivedTweet>,
     pub next: Option<String>,
     pub unavailable: u64,
+    /// 时间线明确结束了（空游标或终止指令），用于区分零媒体账号与接口变化。
+    pub ended: bool,
 }
 
 pub fn image_original(raw: &str) -> Result<String> {
@@ -408,15 +404,11 @@ fn archive_tweet(
         .filter(|s| !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(PlatformError::interface)?;
     if !seen.insert(id.to_owned()) {
-        if pinned {
-            if let Some(saved) = page.tweets.iter_mut().find(|t| t.id == id) {
-                saved.pinned = true;
-            }
+        if pinned && let Some(saved) = page.tweets.iter_mut().find(|t| t.id == id) {
+            saved.pinned = true;
         }
-        if !retweet {
-            if let Some(saved) = page.tweets.iter_mut().find(|t| t.id == id) {
-                saved.retweet = false;
-            }
+        if !retweet && let Some(saved) = page.tweets.iter_mut().find(|t| t.id == id) {
+            saved.retweet = false;
         }
         return Ok(());
     }
@@ -553,7 +545,9 @@ fn archive_item(
         if value.len() > 8192 {
             return Err(PlatformError::interface());
         }
-        if !value.is_empty() {
+        if value.is_empty() {
+            page.ended = true;
+        } else {
             page.next = Some(value.into());
         }
         return Ok(());
@@ -646,6 +640,7 @@ pub fn archive_page(value: &Value) -> Result<ArchivePage> {
                 recognized = true;
                 if instruction["direction"] == "Bottom" {
                     page.next = None;
+                    page.ended = true;
                 }
             }
             Some("TimelineClearCache") => {
