@@ -50,4 +50,4 @@ XArchive 是非官方项目，与 X Corp. 无隶属、背书或赞助关系。�
 
 感谢 MIT 许可的 [CandyACE/x-downloader](https://github.com/CandyACE/x-downloader)，其原始下载器为旧版实现提供了基础。上游 MIT 声明及依赖许可保留在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-Copyright (c) 2026 BErrybearl。XArchive 自身代码采用 [MIT 许可证](LICENSE)，第三方组件保留各自许可。
+Copyright (c) 2026 BErrybearl。XArchive 自身代码采用 [MITNC-1.0 许可证](LICENSE)，第三方组件保留各自许可。

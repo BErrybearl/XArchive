@@ -50,4 +50,4 @@ This project is intended for personal backup and archiving only. Respect content
 
 Thanks to [CandyACE/x-downloader](https://github.com/CandyACE/x-downloader), licensed under MIT, for the original downloader and the basis for the legacy implementation. Its MIT notice and dependency notices are retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-Copyright (c) 2026 BErrybearl. XArchive's own code is licensed under the [MIT License](LICENSE). Third-party components retain their respective licenses.
+Copyright (c) 2026 BErrybearl. XArchive's own code is licensed under the [MITNC-1.0 License](LICENSE). Third-party components retain their respective licenses.
