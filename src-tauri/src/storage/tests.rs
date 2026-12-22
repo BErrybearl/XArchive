@@ -1040,6 +1040,9 @@ fn media_file_lookup_returns_only_indexed_files_inside_media() {
     assert_eq!(mime, "image/jpeg");
     assert_eq!(length, 10);
     assert_eq!(fs::read(&path).unwrap(), b"test bytes");
+    fs::write(&path, b"short").unwrap();
+    let (_, _, actual_length) = store.media_file_for_entity(entity).unwrap().unwrap();
+    assert_eq!(actual_length, 5);
     assert!(store.media_file_for_entity(i64::MAX).unwrap().is_none());
     fs::remove_file(path).unwrap();
     assert!(store.media_file_for_entity(entity).unwrap().is_none());

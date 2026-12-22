@@ -380,17 +380,21 @@ impl Store {
     }
 
     pub fn media_file_for_entity(&self, entity_id: i64) -> Result<Option<(PathBuf, String, u64)>> {
-        let entry: Option<(String, String, i64)> = self.connection.query_row(
-            "SELECT relative_path, mime_type, byte_length FROM media_entities WHERE entity_id=?1",
-            [entity_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ).optional()?;
-        let Some((relative, mime, length)) = entry else {
+        let entry: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT relative_path, mime_type FROM media_entities WHERE entity_id=?1",
+                [entity_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((relative, mime)) = entry else {
             return Ok(None);
         };
         let path = media_path(&std::path::absolute(self.root())?, &relative)?;
         match fs::metadata(&path) {
-            Ok(info) if info.is_file() => Ok(Some((path, mime, sql_unsigned(length)?))),
+            // Range 与 Content-Length 必须以磁盘上的实际字节数为准；索引长度只用于完整性校验。
+            Ok(info) if info.is_file() => Ok(Some((path, mime, info.len()))),
             Ok(_) => Ok(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),

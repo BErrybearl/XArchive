@@ -16,7 +16,7 @@ pub(super) fn serve(state: &AppState, request: &Request, id: &str) -> ApiResult<
         .filter(|id| *id > 0)
         .ok_or_else(|| ApiError::bad("媒体编号无效"))?;
     let store = state.read_store()?;
-    // 索引查询已经确认文件存在并返回长度，不再重复 stat。
+    // 路径和实际长度由索引查询确认；Range 以磁盘字节数为准。
     let (path, mime, size) = store
         .media_file_for_entity(id)?
         .ok_or_else(|| ApiError::missing("媒体文件不存在"))?;
