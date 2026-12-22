@@ -350,6 +350,25 @@ fn account_failure_media_and_history_queries_are_paginated_and_files_stream() {
         .unwrap();
     assert_eq!(bad.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(bad.headers()["content-range"], "bytes */10");
+    let (file, _, _) = storage::Store::open(&f.root)
+        .unwrap()
+        .media_file_for_entity(first)
+        .unwrap()
+        .unwrap();
+    fs::write(file, b"abc").unwrap();
+    let changed = f.auth(HttpMethod::GET, &path).send().unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(changed.headers()["content-length"], "3");
+    assert_eq!(&changed.bytes().unwrap()[..], b"abc");
+    let changed_part = f
+        .auth(HttpMethod::GET, &path)
+        .header("Range", "bytes=0-9")
+        .send()
+        .unwrap();
+    assert_eq!(changed_part.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(changed_part.headers()["content-range"], "bytes 0-2/3");
+    assert_eq!(changed_part.headers()["content-length"], "3");
+    assert_eq!(&changed_part.bytes().unwrap()[..], b"abc");
     assert_eq!(
         f.auth(HttpMethod::GET, "/media-file/99999")
             .send()
